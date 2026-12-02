@@ -359,6 +359,14 @@ func (s *server) handleReleasedReport(
 	if svc == nil || svc.Name == "" {
 		return
 	}
+	// Fence late release reports carried by a superseded session: the service
+	// registered on this stream must still be the leader's active registration
+	// under that member name, otherwise a reconnecting member's old stream could
+	// poison the new barrier round with a stale release.
+	if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok && !sd.isActiveRegisteredService(svc) {
+		logger.Log.Debug("dropping release report from superseded session", "client", svc.Name, "epoch", req.Epoch)
+		return
+	}
 	if reporter, ok := s.handler.serviceDiscovery.(peerReleasedReporter); ok {
 		reporter.onPeerReleased(svc.Name, req.Epoch)
 	}

@@ -313,6 +313,19 @@ func (s *serviceDiscovery) removeIfSame(name string, target *Service) {
 	}
 }
 
+// isActiveRegisteredService reports whether svc is the currently registered
+// service instance under its name. A superseded session's service pointer fails
+// this check even when a newer session has re-registered under the same member
+// name, so late release reports / barrier notifications carried by the old
+// session can be fenced off before they touch the current barrier.
+func (s *serviceDiscovery) isActiveRegisteredService(svc *Service) bool {
+	if svc == nil || svc.Name == "" {
+		return false
+	}
+	current, ok := s.services.Load(svc.Name)
+	return ok && current == svc
+}
+
 func (s *serviceDiscovery) RemoveAll() {
 	var needToBeRemove []string
 
@@ -660,6 +673,7 @@ func (s *serviceDiscovery) maybeSatisfyLeaderBarrierLocked(epoch uint64) bool {
 }
 
 func (s *serviceDiscovery) broadcastBarrierReady(epoch uint64) {
+	term := s.leaderTerm.Load()
 	svcs := s.snapshotSortedServices()
 	if len(svcs) == 0 {
 		return
@@ -668,14 +682,28 @@ func (s *serviceDiscovery) broadcastBarrierReady(epoch uint64) {
 	sem := make(chan struct{}, min(len(svcs), maxBroadcastConcurrency))
 	var wg sync.WaitGroup
 	for _, svc := range svcs {
+		// Stop fanning out as soon as leadership is lost so a deposed leader never
+		// pushes old-term barrier notifications, even before goroutines launch.
+		if !s.isLeaderTermCurrent(term) {
+			break
+		}
 		if svc == nil || svc.Client == nil {
 			continue
 		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(target *Service) {
 			defer wg.Done()
-			defer func() { <-sem }()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-baseCtx.Done():
+				return
+			}
+			// Re-check inside the goroutine: DontBeLeader may have rotated the term
+			// while this fan-out was queued.
+			if !s.isLeaderTermCurrent(term) {
+				return
+			}
 			if cbc, ok := target.Client.(contextBarrierNotifyClient); ok {
 				notifyCtx, cancel := context.WithTimeout(baseCtx, barrierNotifyTimeout)
 				err := cbc.NotifyBarrierReadyContext(notifyCtx, epoch)
@@ -683,6 +711,11 @@ func (s *serviceDiscovery) broadcastBarrierReady(epoch uint64) {
 				if err != nil {
 					logger.Log.Debug("failed to notify peer barrier ready", "client", target.Name, "epoch", epoch, "error", err)
 				}
+				return
+			}
+			// Legacy clients cannot be canceled via context; skip them entirely once
+			// the term is stale instead of issuing a blocking old-term notification.
+			if !s.isLeaderTermCurrent(term) {
 				return
 			}
 			if bc, ok := target.Client.(barrierNotifyClient); ok {
@@ -910,8 +943,16 @@ func (s *serviceDiscovery) startTopologyBroadcast(
 			if ctc, ok := target.Client.(contextTopologyRebalanceClient); ok && len(memberIDs) > 0 {
 				err = ctc.RebalanceTopologyContext(termCtx, memberNumber, totalMembers, memberIDs, epoch, effectiveStrategy)
 			} else if tc, ok := target.Client.(topologyRebalanceClient); ok && len(memberIDs) > 0 {
+				// Legacy clients cannot be canceled through termCtx; fence them on the
+				// term so a deposed leader never issues an old-term rebalance push.
+				if !s.isLeaderTermCurrent(term) {
+					return
+				}
 				err = tc.RebalanceTopology(memberNumber, totalMembers, memberIDs, epoch, effectiveStrategy)
 			} else {
+				if !s.isLeaderTermCurrent(term) {
+					return
+				}
 				err = target.Client.Rebalance(memberNumber, totalMembers)
 			}
 			if err != nil && termCtx.Err() == nil {
