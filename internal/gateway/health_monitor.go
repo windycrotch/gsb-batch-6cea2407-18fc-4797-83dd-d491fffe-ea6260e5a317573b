@@ -31,6 +31,17 @@ const (
 	embyHealthMaxDelaySec   = 10
 	embyHealthMinTimeoutSec = 3
 	embyHealthMaxTimeoutSec = 15
+
+	// embyHealthProbeSlots bounds the number of probes actually in flight across
+	// every node (scheduled ticks, full checks and manual checks combined).
+	embyHealthProbeSlots = 8
+	// embyHealthLoadTimeout bounds the config/settings reads performed before a probe.
+	embyHealthLoadTimeout = 3 * time.Second
+	// embyHealthWriteTimeout bounds the final result persistence.
+	embyHealthWriteTimeout = 3 * time.Second
+	// embyHealthMaxBudget caps a single generation's retry budget so a stuck
+	// upstream cannot occupy a probe slot indefinitely.
+	embyHealthMaxBudget = 65 * time.Second
 )
 
 type embyProbeSettings struct {
@@ -81,6 +92,25 @@ func clampEmbyRetry(count, delaySec int) (int, int) {
 	return count, delaySec
 }
 
+// embyProbeTiming derives the per-attempt timeout, inter-attempt delay and the
+// overall context budget for one probe generation from the configuration
+// snapshot captured when that generation started. Because the values are
+// computed from the captured structs, later settings edits never alter an
+// in-flight probe; a newly started generation reloads the current settings.
+func embyProbeTiming(target embyHealthProbeTarget, settings embyProbeSettings) (retryCount int, perAttemptTimeout, retryDelay, totalBudget time.Duration) {
+	retryCount, retryDelaySec := clampEmbyRetry(target.RetryCount, target.RetryDelaySec)
+	perAttemptTimeout = time.Duration(settings.ProbeTimeoutSec) * time.Second
+	if perAttemptTimeout < time.Duration(embyHealthMinTimeoutSec)*time.Second {
+		perAttemptTimeout = embyHealthProbeTimeout
+	}
+	retryDelay = time.Duration(retryDelaySec) * time.Second
+	totalBudget = time.Duration(1+retryCount)*(perAttemptTimeout+2*time.Second) + time.Duration(retryCount)*retryDelay
+	if totalBudget > embyHealthMaxBudget {
+		totalBudget = embyHealthMaxBudget
+	}
+	return retryCount, perAttemptTimeout, retryDelay, totalBudget
+}
+
 func (s *telemetryStore) LoadEmbyProbeSettings(ctx context.Context) embyProbeSettings {
 	def := defaultEmbyProbeSettings()
 	if s == nil {
@@ -124,6 +154,11 @@ func (s *telemetryStore) SaveEmbyProbeSettings(ctx context.Context, settings emb
 
 var errEmbyHealthLimit = errors.New("maximum monitored server count reached")
 var errEmbyHealthDisabled = errors.New("monitored server is disabled")
+
+// errEmbyHealthStaleGeneration means a probe finished against a configuration
+// generation that has since been superseded (address/path/enabled changed, or
+// the node was deleted). Its result was deliberately not persisted.
+var errEmbyHealthStaleGeneration = errors.New("emby health probe belongs to a stale configuration generation")
 
 type embyHealthCheckPoint struct {
 	CheckedAt   int64 `json:"checked_at"`
@@ -573,21 +608,33 @@ func (s *telemetryStore) CleanupEmbyHealthChecks(ctx context.Context, cutoff int
 }
 
 type embyHealthMonitor struct {
-	store      *telemetryStore
-	resolver   *safeResolver
-	client     *http.Client
-	ctx        context.Context
-	cancel     context.CancelFunc
-	done       chan struct{}
-	wake       chan struct{}
-	flightMu   sync.Mutex
+	store    *telemetryStore
+	resolver *safeResolver
+	client   *http.Client
+	ctx      context.Context
+	cancel   context.CancelFunc
+	done     chan struct{}
+	wake     chan struct{}
+	flightMu sync.Mutex
+	// inFlight holds the active shared probe for each node, keyed by server ID.
+	// A flight is stamped with the config version it was started under; callers
+	// that observe the same version join it, while a config change lets a newer
+	// generation start its own flight. Pointer identity is used when removing
+	// entries so an older generation cannot evict a newer one.
 	inFlight   map[int64]*embyHealthFlight
+	flightWG   sync.WaitGroup
 	probeSlots chan struct{}
 }
 
+// embyHealthFlight is the single shared execution of one probe generation for
+// one node. The probe runs detached from any individual caller's context so
+// that cancelling one manual request neither aborts the shared probe nor
+// fails the other callers waiting on the same result.
 type embyHealthFlight struct {
-	done chan struct{}
-	err  error
+	id            int64
+	configVersion int64
+	done          chan struct{}
+	err           error
 }
 
 func newEmbyHealthMonitor(store *telemetryStore, resolver *safeResolver) *embyHealthMonitor {
@@ -624,7 +671,8 @@ func newEmbyHealthMonitor(store *telemetryStore, resolver *safeResolver) *embyHe
 	}
 	monitor := &embyHealthMonitor{
 		store: store, resolver: resolver, ctx: ctx, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1),
-		inFlight: make(map[int64]*embyHealthFlight), probeSlots: make(chan struct{}, 8),
+		inFlight:   make(map[int64]*embyHealthFlight),
+		probeSlots: make(chan struct{}, embyHealthProbeSlots),
 		client: &http.Client{
 			Transport: transport,
 			Timeout:   time.Duration(embyHealthMaxTimeoutSec+2) * time.Second,
@@ -643,6 +691,10 @@ func (m *embyHealthMonitor) Close() {
 	}
 	m.cancel()
 	<-m.done
+	// Wait for detached shared flights to unwind (their contexts are derived
+	// from m.ctx and are now canceled) so no result is written after the store
+	// is closed and no probe goroutine outlives the monitor.
+	m.flightWG.Wait()
 	m.client.CloseIdleConnections()
 }
 
@@ -733,75 +785,129 @@ func (m *embyHealthMonitor) CheckAllNow(ctx context.Context) error {
 	return nil
 }
 
-func (m *embyHealthMonitor) CheckNow(ctx context.Context, serverID int64) (resultErr error) {
+// CheckNow runs (or joins the shared run of) a probe for one node.
+//
+// The probe result is always attributed to the node configuration version
+// loaded when the check was initiated: the flight captures that target and
+// the probe settings in effect at that moment, and persistence re-checks the
+// version (and enabled state) atomically. Concurrent callers for the same
+// generation share a single flight and receive the same outcome; a
+// configuration change starts a fresh generation instead of joining the
+// stale one.
+func (m *embyHealthMonitor) CheckNow(ctx context.Context, serverID int64) error {
 	if m == nil {
 		return errors.New("health monitor unavailable")
 	}
-	m.flightMu.Lock()
-	if flight, ok := m.inFlight[serverID]; ok {
-		m.flightMu.Unlock()
-		select {
-		case <-flight.done:
-			return flight.err
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	flight := &embyHealthFlight{done: make(chan struct{})}
-	m.inFlight[serverID] = flight
-	m.flightMu.Unlock()
-	defer func() {
-		m.flightMu.Lock()
-		flight.err = resultErr
-		delete(m.inFlight, serverID)
-		close(flight.done)
-		m.flightMu.Unlock()
-	}()
-
-	select {
-	case m.probeSlots <- struct{}{}:
-		defer func() { <-m.probeSlots }()
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-m.ctx.Done():
-		return m.ctx.Err()
-	}
-	loadCtx, cancelLoad := context.WithTimeout(ctx, 3*time.Second)
+	// Load the configuration generation this call is attributed to. These are
+	// primary-key reads on the single SQLite connection; keeping them outside
+	// the flight lock avoids serializing callers on the map mutex.
+	loadCtx, cancelLoad := context.WithTimeout(ctx, embyHealthLoadTimeout)
 	target, err := m.store.EmbyHealthProbeTarget(loadCtx, serverID)
-	settings := m.store.LoadEmbyProbeSettings(loadCtx)
 	cancelLoad()
 	if err != nil {
+		// sql.ErrNoRows means the node was deleted before the probe started.
 		return err
 	}
 	if !target.Enabled {
 		return errEmbyHealthDisabled
 	}
-	perAttemptTimeout := time.Duration(settings.ProbeTimeoutSec) * time.Second
-	if perAttemptTimeout < time.Duration(embyHealthMinTimeoutSec)*time.Second {
-		perAttemptTimeout = embyHealthProbeTimeout
+
+	m.flightMu.Lock()
+	if flight, ok := m.inFlight[serverID]; ok && flight.configVersion == target.ConfigVersion {
+		m.flightMu.Unlock()
+		return m.waitForFlight(ctx, flight)
 	}
-	retryDelay := time.Duration(target.RetryDelaySec) * time.Second
-	totalBudget := time.Duration(1+target.RetryCount)*(perAttemptTimeout+2*time.Second) + time.Duration(target.RetryCount)*retryDelay
-	if totalBudget > 65*time.Second {
-		totalBudget = 65 * time.Second
+	flight := &embyHealthFlight{
+		id:            serverID,
+		configVersion: target.ConfigVersion,
+		done:          make(chan struct{}),
 	}
-	requestContext, cancel := context.WithTimeout(ctx, totalBudget)
-	stopOnClose := context.AfterFunc(m.ctx, cancel)
+	m.inFlight[serverID] = flight
+	m.flightMu.Unlock()
+
+	// Settings are captured at initiation: later changes must not affect this
+	// in-flight generation. LoadEmbyProbeSettings falls back to defaults on any
+	// read/parse error, so this never blocks flight creation.
+	settingsCtx, cancelSettings := context.WithTimeout(m.ctx, embyHealthLoadTimeout)
+	settings := m.store.LoadEmbyProbeSettings(settingsCtx)
+	cancelSettings()
+
+	m.flightWG.Add(1)
+	go m.runEmbyHealthFlight(flight, target, settings)
+	return m.waitForFlight(ctx, flight)
+}
+
+// waitForFlight blocks until the shared flight finishes or the caller gives up
+// waiting. Caller cancellation only abandons the wait; it never cancels the
+// shared probe or corrupts its outcome for the other callers.
+func (m *embyHealthMonitor) waitForFlight(ctx context.Context, flight *embyHealthFlight) error {
+	select {
+	case <-flight.done:
+		return flight.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// runEmbyHealthFlight executes one shared probe generation and persists its
+// result. It is owned by the monitor lifecycle (m.ctx), not by any single HTTP
+// request context.
+func (m *embyHealthMonitor) runEmbyHealthFlight(flight *embyHealthFlight, target embyHealthProbeTarget, settings embyProbeSettings) {
+	defer m.flightWG.Done()
 	defer func() {
-		stopOnClose()
-		cancel()
-	}()
-	sample := m.probeWithRetry(requestContext, target.BaseURL, target.ProbePath, target.RetryCount, retryDelay, perAttemptTimeout)
-	// Do not record a fake server outage if the caller canceled the manual check request or the monitor is closing.
-	if ctx.Err() != nil || m.ctx.Err() != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		// Only remove the map entry if this flight is still the current one for
+		// the node; a newer generation may have replaced it after a config edit.
+		m.flightMu.Lock()
+		if current, ok := m.inFlight[flight.id]; ok && current == flight {
+			delete(m.inFlight, flight.id)
 		}
-		return m.ctx.Err()
+		m.flightMu.Unlock()
+		close(flight.done)
+	}()
+
+	select {
+	case m.probeSlots <- struct{}{}:
+		defer func() { <-m.probeSlots }()
+	case <-m.ctx.Done():
+		// Service is shutting down: never persist a canceled/forged sample.
+		flight.err = m.ctx.Err()
+		return
 	}
-	writeContext, cancelWrite := context.WithTimeout(m.ctx, 3*time.Second)
+
+	retryCount, perAttemptTimeout, retryDelay, totalBudget := embyProbeTiming(target, settings)
+
+	// The probe context derives from the monitor root so that cancelling one
+	// manual caller does not abort the shared probe; the explicit budget still
+	// bounds every attempt and retry wait.
+	probeCtx, cancelProbe := context.WithTimeout(m.ctx, totalBudget)
+	defer cancelProbe()
+	sample := m.probeWithRetry(probeCtx, target.BaseURL, target.ProbePath, retryCount, retryDelay, perAttemptTimeout)
+
+	// Monitor shutdown cancels the probe mid-flight; the resulting zero sample
+	// is not a real observation and must not be written as an offline record.
+	if m.ctx.Err() != nil {
+		flight.err = m.ctx.Err()
+		return
+	}
+
+	writeContext, cancelWrite := context.WithTimeout(m.ctx, embyHealthWriteTimeout)
 	defer cancelWrite()
-	return m.store.RecordEmbyHealthCheck(writeContext, serverID, target.ConfigVersion, sample)
+	err := m.store.RecordEmbyHealthCheck(writeContext, target.ID, target.ConfigVersion, sample)
+	if err == nil {
+		flight.err = nil
+		return
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		// The persistence guard found no row matching (id, config_version,
+		// enabled=1): the node was edited (version bumped), disabled, or deleted
+		// while this generation was in flight. The result is discarded and the
+		// node history/version metadata stays untouched. Joining with
+		// sql.ErrNoRows keeps the historical CheckNow/handler semantics
+		// (callers and the admin HTTP mapping still recognize ErrNoRows).
+		flight.err = errors.Join(errEmbyHealthStaleGeneration, sql.ErrNoRows)
+		return
+	}
+	flight.err = err
 }
 
 func sanitizeDetectedEmbyMeta(value string) string {
