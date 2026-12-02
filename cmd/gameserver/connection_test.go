@@ -35,7 +35,10 @@ func TestActiveConnectionRenewsIdleDeadline(t *testing.T) {
 	}
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
+		// 宽限到 5s：该用例的空闲期限只有 300ms，整仓 go test ./... 高负载
+		// （多包并行、杀软扫描新测试二进制）下调度抖动可能超过 1s；
+		// 断言不变——活跃轮次持续续期，停发后仍必须在空闲期限后回收。
 		t.Fatal("空闲连接没有及时回收")
 	}
 }

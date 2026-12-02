@@ -113,6 +113,10 @@ func (s *Service) Resume(ctx context.Context, c *Connection, oid []byte, device 
 		if string(av.OID) == string(oid) {
 			c.identity, c.hostnum, c.phase, c.deviceID = identity, av.Hostnum, Playing, device
 			c.refreshLoginSent = true
+			// 重连成功即重新进入在线集合并接管角色绑定（世代递增）；
+			// 旧连接尚未完成的 Detach 按身份+世代匹配，不会解除这里的新绑定。
+			s.attachPlayer(c)
+			s.bindConnectionRoleLocked(c, BindingReasonReconnect)
 			// 客户端权威：重连不再补发服务器战斗跳转；已开战会话仅恢复
 			// battleStartSent 防止 battle_fighting 重复上行，未完成战斗由
 			// 客户端 client_need_recover_battle 请求驱动重开准备阶段。

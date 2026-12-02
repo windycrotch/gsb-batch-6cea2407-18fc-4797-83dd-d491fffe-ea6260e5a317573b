@@ -315,6 +315,13 @@ type Connection struct {
 	humanPresenceID          string
 	nextHumanPresenceRefresh int64
 	nativeRecordLists        map[int][]string
+	// 角色绑定生命周期：sessionID 是传输层名额身份（session.Lease.ID），
+	// bindingGen 是该连接持有的绑定世代；detachOnce 保证解绑通知恰好一次。
+	sessionID   string
+	localConnID string
+	bindingGen  uint64
+	roleBound   bool
+	detachOnce  sync.Once
 	// 夏日节点借用副本入口，但原生回调仍是ret、box两参。
 	pendingDungeonBoxCallback bool
 	lastDailyCheckDay         string
@@ -328,7 +335,26 @@ type Connection struct {
 }
 
 func NewConnection() *Connection {
-	return &Connection{phase: Connected, finishedGuides: map[int]bool{}}
+	return &Connection{phase: Connected, finishedGuides: map[int]bool{}, localConnID: nextLocalConnID()}
+}
+
+// SetSessionID 由传输层把会话名额 Lease.ID 绑定到业务连接，
+// 使角色绑定事件中的连接身份与 session.Manager 计数记录一一对应。
+func (c *Connection) SetSessionID(id string) {
+	c.mu.Lock()
+	c.sessionID = id
+	c.mu.Unlock()
+}
+
+// SessionID 返回连接身份：优先传输层名额 ID，未接入传输层的单元测试
+// 连接使用 NewConnection 分配的进程内唯一本地 ID。
+func (c *Connection) SessionID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sessionID != "" {
+		return c.sessionID
+	}
+	return c.localConnID
 }
 func (c *Connection) Phase() Phase { c.mu.Lock(); defer c.mu.Unlock(); return c.phase }
 
@@ -354,6 +380,7 @@ type Service struct {
 	Hotfix                    *hotfix.Catalog
 	Now                       func() time.Time
 	TimeZone                  int
+	bindings                  *BindingRegistry
 	onlineMu                  sync.Mutex
 	online                    map[string]map[*Connection]bool
 	humanOnlineRefreshMu      sync.Mutex
@@ -369,7 +396,7 @@ type Service struct {
 func New(accounts Accounts, catalog *hotfix.Catalog) *Service {
 	// 客户端 reset_time_function 会取负值：timezone_info(-tz)。协议沿用 time.timezone
 	// 的西向秒数；中国标准时间 UTC+8 必须发送 -28800（9AD0A456 @24-31）。
-	s := &Service{Accounts: accounts, Hotfix: catalog, Now: time.Now, TimeZone: -8 * 3600, nativePvpAuthorities: map[string]*nativeengine.Authority{}}
+	s := &Service{Accounts: accounts, Hotfix: catalog, Now: time.Now, TimeZone: -8 * 3600, bindings: NewBindingRegistry(), nativePvpAuthorities: map[string]*nativeengine.Authority{}}
 	s.loadNativePvpEnvironment()
 	return s
 }
@@ -960,6 +987,8 @@ func (s *Service) BecomePlayer(c *Connection) ([]Push, error) {
 	}
 	c.phase = Playing
 	s.attachPlayer(c)
+	// 登录成功即建立角色↔连接绑定；断开时 Detach 恰好发出一次解绑通知。
+	s.bindConnectionRoleLocked(c, BindingReasonLogin)
 	s.initializeHumanDelivery(c)
 	if err := s.refreshHumanPresence(context.Background(), c); err != nil {
 		log.Printf("真人在线租约登记失败，将由Tick重试：%v", err)

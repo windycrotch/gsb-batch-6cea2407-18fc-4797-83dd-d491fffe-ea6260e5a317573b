@@ -96,14 +96,32 @@ func main() {
 			log.Fatal(err)
 		}
 	}
+	maintenanceCtx, stopMaintenance := context.WithCancel(context.Background())
+	defer stopMaintenance()
+	svc.StartPeriodicMaintenance(maintenanceCtx)
+	mgr := session.NewManager(cfg.MaxSessions)
+	// 空闲回收兜底：传输层读截止时间是连接级权威回收（完整帧续期、半帧不续期），
+	// Reaper 只清理异常残留的名额记录；阈值略大于空闲期限，避免与正常超时竞争。
+	mgr.OnExpire = func(s session.Session) {
+		log.Printf("会话名额空闲回收 id=%s ip=%s 最近活动=%s", s.ID, s.ClientIP, s.LastActive.Format(time.RFC3339))
+	}
+	mgr.StartReaper(maintenanceCtx, 30*time.Second, connectionIdleTimeout+30*time.Second)
 	if cfg.DebugBind != "" {
 		host, _, err := net.SplitHostPort(cfg.DebugBind)
 		if err != nil || !net.ParseIP(host).IsLoopback() {
 			log.Fatal("HS_GAME_DEBUG_BIND 必须绑定本机回环 IP")
 		}
-		debug := &http.Server{Addr: cfg.DebugBind, Handler: game.DebugHandler(svc, cfg.MaxSessions), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second}
+		svc.AddBindingListener(func(ev game.BindingEvent) {
+			if ev.Kind == game.BindingEventBind {
+				log.Printf("角色绑定 role=%s conn=%s gen=%d takeover=%v reason=%s", ev.RoleKey, ev.ConnID, ev.Generation, ev.TakenOver, ev.Reason)
+			} else {
+				log.Printf("角色解绑通知(恰好一次) role=%s conn=%s gen=%d superseded=%v still_bound=%v reason=%s",
+					ev.RoleKey, ev.ConnID, ev.Generation, ev.Superseded, ev.RoleStillBound, ev.Reason)
+			}
+		})
+		debug := &http.Server{Addr: cfg.DebugBind, Handler: game.DebugHandlerWithGateway(svc, mgr, cfg.MaxSessions), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second}
 		go func() { log.Fatal(debug.ListenAndServe()) }()
-		log.Printf("本机业务演练接口监听 %s", cfg.DebugBind)
+		log.Printf("本机业务演练接口监听 %s（含 /debug/gateway/sessions 与 /debug/gateway/bindings 观察端点）", cfg.DebugBind)
 	}
 	if cfg.AdminBind != "" {
 		if _, _, err := net.SplitHostPort(cfg.AdminBind); err != nil || len(cfg.AdminToken) < 32 {
@@ -116,10 +134,6 @@ func main() {
 	if rsaKey == nil {
 		log.Printf("HS_GAME_RSA_KEY 未配置：session_key 将按明文 SessionKey 解析（仅限联调）")
 	}
-	maintenanceCtx, stopMaintenance := context.WithCancel(context.Background())
-	defer stopMaintenance()
-	svc.StartPeriodicMaintenance(maintenanceCtx)
-	mgr := session.NewManager(cfg.MaxSessions)
 	log.Printf("游戏服务监听 %s，会话上限 %d，加密=%v", cfg.GameBind, cfg.MaxSessions, rsaKey != nil)
 	for {
 		conn, err := ln.Accept()
@@ -133,21 +147,37 @@ func main() {
 
 // serve 承载单条连接：MobileRPC 帧 ↔ RC4 门 ↔ 传输适配 ↔ 业务层。
 func serve(conn net.Conn, mgr *session.Manager, svc *game.Service, key *rsa.PrivateKey, maxPayload int) {
-	serveWithIdleTimeout(conn, mgr, svc, key, maxPayload, connectionIdleTimeout)
+	serveWithTimeouts(conn, mgr, svc, key, maxPayload, connectionIdleTimeout, connectionWriteTimeout)
 }
 
 // 空闲期限只约束两次完整帧之间的等待；有心跳的长连接可持续在线。
 // 单独限制写入，避免客户端停止读取时占住会话；测试可缩短空闲期限。
+// 保留历史签名（既有连接测试直接调用），写超时使用生产默认值。
 func serveWithIdleTimeout(conn net.Conn, mgr *session.Manager, svc *game.Service, key *rsa.PrivateKey, maxPayload int, idle time.Duration) {
+	serveWithTimeouts(conn, mgr, svc, key, maxPayload, idle, connectionWriteTimeout)
+}
+
+// serveWithTimeouts 是连接生命周期的完整实现，idle 约束读帧间隔、
+// writeTimeout 约束单次写；测试可注入短超时覆盖半帧慢速与写阻塞路径。
+func serveWithTimeouts(conn net.Conn, mgr *session.Manager, svc *game.Service, key *rsa.PrivateKey, maxPayload int, idle, writeTimeout time.Duration) {
 	defer conn.Close()
-	s, err := mgr.New(conn.RemoteAddr().String())
+	// 名额申请先于任何握手/业务处理：满额即拒绝并关闭，拒绝连接不读不写。
+	lease, err := mgr.Acquire(conn.RemoteAddr().String())
 	if err != nil {
+		st := mgr.Stats()
+		log.Printf("拒绝连接 %s：会话名额耗尽 active=%d capacity=%d rejected_total=%d err=%v",
+			conn.RemoteAddr(), st.Active, st.Capacity, st.Rejected, err)
 		return
 	}
-	defer mgr.Remove(s.ID)
+	sessionID := lease.ID()
+	// 归还与连接生命周期绑定：defer 幂等，任何退出路径（读超时/写失败/
+	// 解码错误/对端关闭/显式 close）都恰好释放本连接自己的名额。
+	defer lease.Release()
 	_ = conn.SetReadDeadline(time.Now().Add(idle))
-	g := newGate(maxPayload, func(format string, v ...any) { log.Printf("连接 %s "+format, append([]any{s.ID}, v...)...) })
+	g := newGate(maxPayload, func(format string, v ...any) { log.Printf("连接 %s "+format, append([]any{sessionID}, v...)...) })
 	biz := game.NewConnection()
+	// 业务连接与名额身份对齐：角色绑定事件中的 conn_id 即会话 ID。
+	biz.SetSessionID(sessionID)
 	defer svc.Detach(biz)
 	var mu sync.Mutex
 	buf := make([]byte, 0, 64*1024)
@@ -159,7 +189,7 @@ func serveWithIdleTimeout(conn net.Conn, mgr *session.Manager, svc *game.Service
 		for _, f := range frames {
 			wire, encErr := mobileproto.Encode(f, maxPayload)
 			if encErr != nil {
-				log.Printf("连接 %s 编码失败: %v", s.ID, encErr)
+				log.Printf("连接 %s 编码失败: %v", sessionID, encErr)
 				return false
 			}
 			g.mu.Lock()
@@ -169,9 +199,10 @@ func serveWithIdleTimeout(conn net.Conn, mgr *session.Manager, svc *game.Service
 				wire = enc
 			}
 			g.mu.Unlock()
-			_ = conn.SetWriteDeadline(time.Now().Add(connectionWriteTimeout))
+			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 			_, err := conn.Write(wire)
 			if err != nil {
+				log.Printf("连接 %s 写入失败: %v", sessionID, err)
 				return false
 			}
 		}
@@ -191,7 +222,7 @@ func serveWithIdleTimeout(conn net.Conn, mgr *session.Manager, svc *game.Service
 				pushes, err := svc.Tick(ctx, biz)
 				cancel()
 				if err != nil {
-					log.Printf("连接 %s 战斗时钟失败: %v", s.ID, err)
+					log.Printf("连接 %s 战斗时钟失败: %v", sessionID, err)
 					continue
 				}
 				if len(pushes) > 0 && !writeFrames(g.encodePushes(pushes)) {
@@ -217,20 +248,22 @@ func serveWithIdleTimeout(conn net.Conn, mgr *session.Manager, svc *game.Service
 		for len(buf) > 0 {
 			f, used, complete, decErr := mobileproto.Decode(buf, maxPayload)
 			if decErr != nil {
+				log.Printf("连接 %s 帧解码错误，关闭并归还名额: %v", sessionID, decErr)
 				return
 			}
 			if !complete {
 				break
 			}
 			buf = buf[used:]
-			// 完整帧到达才续期，半帧慢速传输不能无限延长连接。
+			// 完整帧到达才续期与 Touch：半帧慢速传输不能无限延长连接或名额活动时间。
 			_ = conn.SetReadDeadline(time.Now().Add(idle))
+			mgr.Touch(sessionID)
 			if !writeFrames(g.handleFrame(svc, biz, key, f)) {
 				return
 			}
 		}
 		if err != nil {
-			log.Printf("连接 %s 读取结束: %v", s.ID, err)
+			log.Printf("连接 %s 读取结束: %v", sessionID, err)
 			return
 		}
 	}
