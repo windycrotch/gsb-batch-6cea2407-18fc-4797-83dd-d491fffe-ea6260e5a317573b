@@ -39,6 +39,8 @@ func CreateLog(c *fiber.Ctx) error {
 		})
 	}
 
+	database.NotifyRulesChanged()
+
 	return c.Status(fiber.StatusCreated).JSON(Res{
 		Message: "Log created",
 		Data:    log,
@@ -118,6 +120,8 @@ func UpdateLog(c *fiber.Ctx) error {
 		})
 	}
 
+	database.NotifyRulesChanged()
+
 	return c.Status(fiber.StatusOK).JSON(Res{
 		Message: "Log updated",
 	})
@@ -140,6 +144,8 @@ func DeleteLog(c *fiber.Ctx) error {
 			Message: "Log not found",
 		})
 	}
+
+	database.NotifyRulesChanged()
 
 	return c.Status(fiber.StatusOK).JSON(Res{
 		Message: "Log deleted",

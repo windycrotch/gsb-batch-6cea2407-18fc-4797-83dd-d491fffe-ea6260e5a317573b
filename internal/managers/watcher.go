@@ -22,6 +22,7 @@ type ChangeWatcherManager struct {
 	watchers []*ChangeWatcher // All watchers
 	ticker   *time.Ticker     // Shared polling ticker
 	stopChan chan struct{}    // Channel to stop polling
+	stopOnce sync.Once        // Makes StopWatchers idempotent
 	mu       sync.Mutex       // Mutex for thread-safe access
 }
 
@@ -59,9 +60,12 @@ func StartWatchers(interval time.Duration) {
 	}()
 }
 
-// StopWatchers gracefully stops the polling goroutine
+// StopWatchers gracefully stops the polling goroutine.
+// It is idempotent: repeated calls are safe and do not panic
 func StopWatchers() {
-	close(watcherManager.stopChan)
+	watcherManager.stopOnce.Do(func() {
+		close(watcherManager.stopChan)
+	})
 }
 
 // runChecks executes checks for all registered watchers

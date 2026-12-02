@@ -2,11 +2,18 @@ package scanner
 
 import (
 	"context"
+	"io"
 	"time"
 
-	"github.com/docker/docker/client"
+	"github.com/docker/docker/api/types/container"
 	"github.com/ilyxenc/rattle/internal/docker"
 )
+
+// LogSource abstracts the Docker API call a LogScanner needs, so tests can
+// substitute a fake log stream
+type LogSource interface {
+	ContainerLogs(ctx context.Context, containerID string, options container.LogsOptions) (io.ReadCloser, error)
+}
 
 // OnLogFunc is the type for a log line analyzer callback
 type OnLogFunc func(container docker.ContainerInfo, line string)
@@ -17,7 +24,7 @@ type OnLogFunc func(container docker.ContainerInfo, line string)
 // For each log line, it calls the `OnLog` callback. If the log stream is interrupted,
 // it automatically retries connecting with a specified delay and retry limit
 type LogScanner struct {
-	Client         *client.Client       // Docker client used to access container logs
+	Client         LogSource            // Docker client used to access container logs
 	Container      docker.ContainerInfo // Container info like id, name etc
 	OnLog          OnLogFunc            // Callback function invoked for each log line received
 	Since          time.Time            // Since specifies the starting point for reading container logs. It helps avoid processing old logs or duplicating entries after reconnects

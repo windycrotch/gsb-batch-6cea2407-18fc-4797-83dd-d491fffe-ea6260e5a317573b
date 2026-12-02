@@ -5,6 +5,7 @@ import (
 
 	"github.com/ilyxenc/rattle/internal/config"
 	"github.com/ilyxenc/rattle/internal/docker"
+	"github.com/ilyxenc/rattle/internal/logger"
 )
 
 // NotificationType defines the type of event being reported to Telegram
@@ -30,10 +31,16 @@ type Notification struct {
 	Containers []docker.ContainerInfo // For summary events like containers list
 }
 
-// Notify sends a formatted notification to the configured Telegram chat
+// Notify sends a formatted notification to the configured Telegram chat.
+// Notifications submitted after shutdown has begun are dropped
 func Notify(n Notification) {
+	if IsShuttingDown() {
+		logger.Log.Debugw("Notification suppressed: shutdown in progress", "type", n.Type)
+		return
+	}
+
 	msg := RenderNotification(n)
-	SendPlainText(msg)
+	Sender(msg)
 }
 
 // RenderNotification formats a notification message based on its type

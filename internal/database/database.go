@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/ilyxenc/rattle/internal/config"
+	applog "github.com/ilyxenc/rattle/internal/logger"
 	"github.com/ilyxenc/rattle/internal/models"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -45,6 +46,19 @@ func AutoMigrate() error {
 	return DB.AutoMigrate(
 		&models.User{}, &models.LogExclusion{}, &models.Chat{}, &models.Container{}, &models.Mode{},
 	)
+}
+
+// NotifyRulesChanged publishes a Postgres NOTIFY so that the scanner process
+// reloads its rules immediately instead of waiting for the next poll.
+// It is best-effort: a failure only means the scanner falls back to polling
+func NotifyRulesChanged() {
+	if DB == nil {
+		return
+	}
+
+	if err := DB.Exec("SELECT pg_notify('rattle_rules_changed', 'rules')").Error; err != nil {
+		applog.Log.Warnf("Failed to publish rules-changed notification: %v", err)
+	}
 }
 
 func Initialize() error {

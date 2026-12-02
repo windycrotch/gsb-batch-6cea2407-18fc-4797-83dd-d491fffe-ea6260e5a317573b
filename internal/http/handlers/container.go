@@ -42,6 +42,8 @@ func CreateContainer(c *fiber.Ctx) error {
 		})
 	}
 
+	database.NotifyRulesChanged()
+
 	return c.Status(fiber.StatusCreated).JSON(Res{
 		Message: "Container created",
 		Data:    container,
@@ -134,6 +136,8 @@ func UpdateContainer(c *fiber.Ctx) error {
 		})
 	}
 
+	database.NotifyRulesChanged()
+
 	return c.Status(fiber.StatusOK).JSON(Res{
 		Message: "Container updated",
 	})
@@ -156,6 +160,8 @@ func DeleteContainer(c *fiber.Ctx) error {
 			Message: "Container not found",
 		})
 	}
+
+	database.NotifyRulesChanged()
 
 	return c.Status(fiber.StatusOK).JSON(Res{
 		Message: "Container deleted",

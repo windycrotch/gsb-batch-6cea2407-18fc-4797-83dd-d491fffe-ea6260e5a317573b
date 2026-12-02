@@ -54,6 +54,8 @@ func UpdateFilteringMode(c *fiber.Ctx) error {
 			})
 		}
 
+		database.NotifyRulesChanged()
+
 		return c.Status(fiber.StatusOK).JSON(Res{
 			Message: "Filtering mode created",
 			Data:    newMode,
@@ -65,6 +67,8 @@ func UpdateFilteringMode(c *fiber.Ctx) error {
 			Message: "Failed to update filtering mode",
 		})
 	}
+
+	database.NotifyRulesChanged()
 
 	return c.Status(fiber.StatusOK).JSON(Res{
 		Message: "Filtering mode updated",

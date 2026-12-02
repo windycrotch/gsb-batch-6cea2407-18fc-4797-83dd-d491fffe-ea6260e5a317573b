@@ -3,6 +3,7 @@ package telegram
 import (
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -16,6 +17,24 @@ var client *resty.Client
 var (
 	baseURL string // Base URL for Telegram Bot API
 )
+
+// Sender delivers a rendered notification message. It is a variable so tests
+// can substitute a local stub instead of the real Telegram transport
+var Sender = SendPlainText
+
+// shuttingDown gates notifications: once shutdown begins, no new alerts are sent
+var shuttingDown atomic.Bool
+
+// BeginShutdown permanently stops further notifications from being sent.
+// It is idempotent
+func BeginShutdown() {
+	shuttingDown.Store(true)
+}
+
+// IsShuttingDown reports whether notification sending has been shut down
+func IsShuttingDown() bool {
+	return shuttingDown.Load()
+}
 
 // Init initializes the Telegram client and configures retry behavior
 func Init() {

@@ -36,7 +36,13 @@ func (s *LogScanner) Start(ctx context.Context) error {
 			return fmt.Errorf("max retry reached for %s: %w", s.Container.Name, err)
 		}
 
-		time.Sleep(s.ReconnectDelay)
+		// Wait before reconnecting, but wake up immediately on shutdown so
+		// scanner goroutines always finish in bounded time
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(s.ReconnectDelay):
+		}
 		since = time.Now() // Update `since` to avoid getting duplicates
 	}
 }
