@@ -1,0 +1,20 @@
+# Documents against the code (DOC-008, standards/documentation.md#doc-sync).
+# pr.yml calls it on every pull request; on main it runs on every push, with
+# no path filter.
+name: Docs
+on:
+  push:
+    branches: [main]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    uses: otfabric/.github/.github/workflows/docs-check.yml@v3.8.0
+    with:
+      policy-version: v1.7.0
+      docsync-version: v0.4.0
+    secrets: inherit

@@ -1,0 +1,44 @@
+/bin/
+/gsdml-corpus.json
+/gsdml-corpus.md
+coverage.out
+coverage.html
+*.pcap
+# The recorded traffic of the capture corpus is committed.
+!/testdata/captures/**/*.pcap
+.DS_Store
+interop-results/
+
+# Build artefacts live in /bin/ and /release/ (otfabric/engineering REPO-005)
+/release/
+*.test
+
+# Output of a bare `go build`, anchored so it can never hide a source folder
+/examples/alarms/alarms
+/examples/chaos/chaos
+/examples/controller/controller
+/examples/device/device
+/examples/discovery/discovery
+/examples/gsdml/gsdml
+/examples/gsdmlimport/gsdmlimport
+/examples/gsdmltyped/gsdmltyped
+/examples/gsdx/gsdx
+/examples/hello/hello
+/examples/mrp/mrp
+/examples/observability/observability
+/examples/quickstart/quickstart
+/examples/records/records
+/examples/topology/topology
+/internal/cmd/gengsdml/gengsdml
+/internal/cmd/gsdmlc/gsdmlc
+/internal/cmd/l2bench/l2bench
+/interop/otfnode/otfnode
+
+# go build ./internal/cmd/l2bench in the root
+/l2bench
+
+# Schema copies fetched by scripts/gsdml-xsd-audit.sh; never committed
+/.xsd/
+
+# Checkout of the private otfabric/profinet-gsdml-schema (scripts/gsdml-schemas.sh fetch)
+/.gsdml-schemas/

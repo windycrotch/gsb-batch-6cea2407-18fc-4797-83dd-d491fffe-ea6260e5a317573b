@@ -1,0 +1,2485 @@
+# Releases
+
+go-profinet follows semantic versioning from v1.0.0; before that, minor
+versions may change the API. Releases are tagged by the Release workflow
+(`.github/workflows/release.yml`).
+
+The notes of a version are the body of its GitHub release: the Release
+workflow (the shared `go-package-release.yml`) takes everything after the
+heading `## vX.Y.Z` up to the next line that is exactly `---`. So: one
+section per version, newest first, the heading exactly `## vX.Y.Z`, each
+section ending with a `---` line and no `---` line inside a section.
+
+## Release checklist
+
+1. `make check` and `make test-e2e` pass; the Interop workflow is green; a
+   Soak run of the release commit (25 runs) is entirely green.
+2. `INTEROP_REF` (Makefile, `.github/workflows/interop.yml` and
+   `.github/workflows/kernel-mrp.yml`) names the profinet-interop release
+   the matrix in INTEROPERABILITY.md and docs/FEATURE-STATUS.md came from;
+   the Kernel MRP workflow is green.
+3. This file lists the changes under the new version, in a `## vX.Y.Z`
+   section ending with `---` (`make release-notes-check`); API changes are
+   called out.
+4. Run the Release workflow with the version bump.
+5. Update profinetctl: `go get github.com/otfabric/go-profinet@<tag>`.
+
+---
+
+## v0.28.1
+
+**Date:** 2026-12-01
+**Previous release:** v0.28.0
+
+## Summary
+
+A patch release for the Security Class 1 capabilities of v0.28.0: a DCP
+Start Transaction that the device refuses while RejectDCPsetRequests is in
+force no longer holds the device against other tools, and the
+documentation says what v0.28.0 is and is not. No API change.
+
+## Changes
+
+### Fixed
+
+- **dcp**: a Control/Start or Control/Stop block that the responder
+  refuses (while a `dcp.SetGuard` reports `RejectSets`, as a device does
+  under an AR that set RejectDCPsetRequests) has no effect. In v0.28.0 a
+  refused Start still opened a Set transaction of its requester for 3 s:
+  another tool's Signal, which RejectDCPsetRequests leaves allowed, was
+  answered "resource error", and so was every Set of another tool for up
+  to 3 s after the AR ended; a refused Stop closed the requester's
+  transaction. Now only a bracket answered without error opens or closes
+  a transaction.
+
+### Documentation
+
+- SECURITY.md, LIMITATIONS.md, README.md, INTEROPERABILITY.md,
+  docs/FEATURE-STATUS.md, docs/DCP.md, docs/DEVICE.md, docs/CONTROLLER.md,
+  docs/PI-MEMBERSHIP.md and the package comments: v0.28.0 implements two
+  **Security Class 1 capabilities** (RejectDCPsetRequests and the CIM
+  SNMP records), **not Security Class 1**; GSD signing, its third part, is
+  not implemented.
+- Two behaviours are marked as **interoperability interpretations taken
+  from p-net, pending PI's normative text** (the Security Class 1
+  guideline, PI order 7.312): an empty community name in CIMSNMPAdjust
+  keeps the name in force (for those two names only: a DCP Set of an empty
+  NameOfStation and ResetToFactory are unchanged), and the DCP Start/Stop
+  brackets are refused under RejectDCPsetRequests (DCP Set transaction
+  control only, not the controller's lifecycle, the AR or a safety stop).
+- Confirmed: the SNMP agent stays read-only; with read-write access it
+  accepts both communities, for reads only.
+
+### Tests
+
+- `dcp`: `TestSetGuardRefusedStartHoldsNothing` (after a refused Start,
+  another tool's Signal is answered and its Set applied as soon as the
+  guard lifts), `TestSetGuardRefusedStopEndsNothing` (a transaction opened
+  before the guard is not ended by a refused Stop). Both fail on v0.28.0.
+
+---
+
+## v0.28.0
+
+**Date:** 2026-11-30
+**Previous release:** v0.27.0
+
+## Summary
+
+PROFINET security, which policy 1.7's review deferred, as far as public
+evidence allows: two of the three parts of Security Class 1, the
+RejectDCPsetRequests flag of a Connect and the CIM SNMP records. This is
+not Security Class 1: GSD signing, its third part, needs the GSDX
+specification and PI's signing service, and Security Classes 2 and 3 need
+the PROFINET Security specifications, all members-only
+(SECURITY.md, "PROFINET security classes"; docs/PI-MEMBERSHIP.md). The
+wire formats come from Wireshark's PNIO dissector and the behaviour from
+p-net 67301c5fc7's source; PI's Security Class 1 guideline was not read.
+Neither part authenticates anything. All API changes are additions; one
+default behaviour changed (below).
+
+## Changes
+
+### Added
+
+- **RejectDCPsetRequests** (`pnio.ARPropRejectDCPSet`, bit 27 of
+  ARProperties): `controller.DeviceConfig.RejectDCPSet` sets it in the
+  AR's Connect; `device.ARInfo.RejectDCPSet` reports it.
+- **`dcp.SetGuard`**: an optional interface of a `dcp.Station`. While
+  `RejectSets` reports true, the responder refuses every Set block but
+  Control/Signal (Start and Stop included) with "SET not possible by
+  local reasons", before `Policy.Authorize` and the station see it, and
+  audits it as the new **`dcp.AuditRejectedByAR`**. `Policy.ReadOnly` is
+  checked first.
+- **CIM SNMP records** (`pnio.CIMSNMPAdjust`, `pnio.CIMSNMPReal`,
+  `DecodeCIMSNMPAdjust`, `DecodeCIMSNMPReal`, `SNMPControl` with
+  `SNMPDisabled`, `SNMPReadOnly`, `SNMPReadWrite`, `MaxCommunityLen`,
+  `BlockCIMSNMPAdjust` 0x0300, `BlockCIMSNMPReal` 0x0302,
+  `IndexCIMSNMPAdjust` 0x8200, `IndexCIMSNMPReal` 0x8201). Validate
+  applies p-net's rules for a write.
+- **`device.SNMPConfig.Adjustable`** (opt-in): the device serves both
+  records on the interface submodule. A controller disables the SNMP
+  agent or replaces its communities with CIMSNMPAdjust; the access is
+  kept in `Config.Store` and restored at start; CIMSNMPReal reports it; a
+  read of CIMSNMPAdjust returns the control without the names; a
+  ResetToFactory of the communication parameters returns to `Community`.
+  An empty name keeps the current one. The agent stays read-only:
+  read-write access accepts both communities for reads. Refusals:
+  ERRORS.md, "PNIO status".
+- **`snmp.Agent.SetCommunities`** and **`snmp.Stats.Disabled`**: the
+  communities an agent accepts can be replaced while it runs; with none,
+  it drops every request.
+
+### Changed
+
+- **A device honours RejectDCPsetRequests.** go-profinet's device used to
+  ignore the bit; now, while an AR whose Connect set it is not closed, it
+  refuses DCP Set requests of every tool (name, IP, DHCP,
+  ResetToFactory), as p-net does. A controller that sets the bit gets what
+  it asked for; tools that rename or re-address a device under such an AR
+  get BlockError 5.
+
+### Breaking
+
+None in the API. Behaviour: the DCP Set refusal above, only with a
+controller that sets RejectDCPsetRequests.
+
+### Tests
+
+- `pnio`: golden vectors of both blocks (go-profinet's padding and p-net's
+  four padding octets), each decode error, `Validate`'s table,
+  `FuzzCIMSNMP`.
+- `dcp`: `TestSetGuardRejects` (every Set block and the transaction
+  brackets refused, Signal and Get answered, the audit and counters,
+  `Authorize` and the station never reached), `TestSetGuardReadOnlyFirst`.
+- `snmp`: `TestSetCommunities`.
+- `device`: `TestSNMPAdjust` (write, read, persistence across a restart,
+  the reset, each refusal), `TestSNMPAdjustReadWriteFirst`,
+  `TestSNMPNotAdjustable`, `TestSNMPAdjustStoreFailure`,
+  `TestSNMPAdjustStoredInvalid`, `TestRejectDCPSet`.
+- e2e on the virtual network: `TestSecurityClass1Parts` (go-profinet's
+  controller sets the flag: a tool's DCP SetName refused and its Signal
+  answered while the AR runs, accepted after it; the controller replaces
+  the SNMP community and reads CIMSNMPReal). Its capture decodes with
+  tshark 4.6.10 as "RejectDCPsetRequests: Rejected" and as a CIMSNMPAdjust
+  and CIMSNMPReal without an expert note. Not run against an independent
+  stack: profinet-interop's tshark (4.0.17) predates both, and its pinned
+  p-net build implements neither.
+
+---
+
+## v0.27.0
+
+**Date:** 2026-11-30
+**Previous release:** v0.26.0
+
+## Summary
+
+The three items policy 1.7's review of v0.26.0 deferred: an allow-list
+of what a controller sends, a guard around the handler of a standalone
+`rpc.Server`, and `profinet.ContextLogger` support. All API changes are
+additions; the default behaviour is unchanged except that an `rpc.Handler`
+that panics no longer ends the process.
+
+## Changes
+
+### Added
+
+- **`controller.Allowlist`** (`controller.Config.Allowed`,
+  `controller.RecordClientOptions.Allowed` with `NewRecordClientWith`): a
+  local, opt-in restriction of what a controller or a `RecordClient`
+  sends, by operation class (`Operation`: `OpConnect`, `OpRead`,
+  `OpReadImplicit`, `OpWrite`, `OpPrmBegin`, `OpPrmEnd`,
+  `OpOtherControl`, `OpDCPSet`), by record index range for reads and
+  writes (`ReadIndexes`, `WriteIndexes` as `IndexRange`; each item of a
+  WriteMultiple), and by DCP Set block (`DCPBlocks`). A request outside it
+  returns a `*controller.NotAllowedError` before anything is sent, is
+  reported to `Allowlist.Refused` as a typed `controller.Refusal` (op,
+  station, address, AR UUID, record or block) and logged, and is not a
+  `Metrics.OnRecord`. `AddDevice` refuses a device whose startup (Connect,
+  parameter writes, PrmEnd, the DCP Set of its IP with `AssignIP`) it
+  does not allow, with an error matching `ErrInvalidConfig` and
+  `ErrNotAllowed`, so the lifecycle never retries what it may not send;
+  `Reparameterize` checks every step before PrmBegin. Release, DCP
+  Identify and Get, alarm acknowledgements, the answer to ApplicationReady
+  and the cyclic outputs are not restricted. nil restricts nothing, as
+  before. Modelled on go-ethernetip's `WithAllowedServices` and
+  go-s7comm's `WithAllowedJobs`.
+- **`dcp.SetAllowlist`** (`dcp.ClientOptions.Allowed`, `dcp.SetRefusal`,
+  `dcp.NotAllowedError`, `(*dcp.Client).Allows`): the same for the Set
+  blocks of a DCP requester; one block outside `Blocks` refuses the whole
+  Set. The controller derives it from `Config.Allowed`.
+- **`profinet.ErrNotAllowed`**: the sentinel both refusals match.
+- **`rpc.ServerStats.HandlerFailures`**: the calls whose handler panicked
+  or called `runtime.Goexit`.
+
+### Changed
+
+- **`rpc.Server` guards its handlers.** Each `Handler.ServeRPC` runs on a
+  goroutine of its own while the worker waits. One that panics or calls
+  `runtime.Goexit` is answered with a FAULT (`StatusFaultUnspec`), which
+  grants nothing, is logged and counted, and the activity is free for its
+  next call. Before, a panic ended the process and a `runtime.Goexit` left
+  the activity executing, so that its next call was rejected as busy. The
+  device's handler, which guards the application's callbacks itself, is
+  unaffected.
+- **`profinet.ContextLogger` is used.** The entries that belong to a
+  request (an RPC call a device or `rpc.Server` serves, a decision of
+  `Config.Authorize` or `Policy.Authorize`, a refusal of an allow-list, a
+  DCP Identify, a re-parameterization; OBSERVABILITY.md lists them) are a
+  constant message with fields, logged through `ContextLogger` with the
+  request's context when the logger implements it, else through
+  `FieldLogger`, else as `message key=value ...` through the printf
+  method. Their text changed accordingly (for example
+  `device: connect rejected source=… error=…` for
+  `device: connect from … rejected: …`).
+- The release workflow uses the shared `go-package-release.yml` v3.9.0.
+
+### Breaking
+
+None in the API. Behaviour: an `rpc.Handler` that panicked ended the
+process and now gets a FAULT answered; the text of the log entries listed
+above changed.
+
+### Tests
+
+- `controller`: `TestAllowlistRunning` (a running device: a write outside
+  the write indexes, a WriteMultiple with one such item, a read outside the
+  read indexes, a re-parameterization, another Control, CheckTopology's
+  implicit read and a DCP Set, each refused with its typed error and
+  Refusal, the device's RPC server receiving no request and `Metrics` no
+  record access; Close still releases the AR), `TestAllowlistStartup`
+  (every startup refusal of `AddDevice`, without a Refusal),
+  `TestRecordClientWith` (a device access AR, a Release never refused, a
+  `Refused` that panics or calls `runtime.Goexit`), `TestAllowlistConfig`,
+  `TestAllowlistDCPDerivation`, `TestAllowlistDCPSetThroughController`.
+- `dcp`: `TestSetAllowlist` (each Set method refused, nothing reaching the
+  responder's audit, the copy taken by `NewClient`, the transaction
+  brackets, Identify and Get), `TestSetAllowlistEmpty`,
+  `TestSetAllowlistRefusedFails`.
+- `rpc`: `TestServerGuardsHandler` (panic, `runtime.Goexit`, and a panic
+  after an effect, each answered with a FAULT on one activity and one
+  worker that then serve the next call), `TestServerHandlerErrorLogged`.
+- `internal/logx`: the ContextLogger, FieldLogger and printf paths, the
+  trace of the request's context reaching the handler, no formatting for a
+  discarded entry.
+- e2e on the virtual network: `TestControllerAllowlist` (a monitoring
+  controller whose refused write, re-parameterization and DCP Set never
+  reach the device, with the refusals logged under the caller's trace
+  identifier) and `TestRPCServerGuard`.
+
+---
+
+## v0.26.0
+
+**Date:** 2026-11-29
+**Previous release:** v0.25.0
+
+## Summary
+
+Policy 1.7 of otfabric/engineering: decision points for the application
+(SEC-R02) and typed security-relevant facts (OBS-R02). An IO-Device asks
+`Config.Authorize` before it carries out a Connect, a record Read or Write
+(the I&M, PDev, MRP and diagnosis records it serves itself included) or a
+Control PrmBegin and PrmEnd, and the DCP responder asks
+`Policy.Authorize` before each Set block. Decisions and refused Connects
+are reported as typed events, the device's cyclic counters are readable,
+and every application callback of the device, the DCP responder and the
+controller is now guarded: one that panics or calls `runtime.Goexit` no
+longer ends the library goroutine that called it. All API changes are
+additions (gorelease against v0.25.0: 26 compatible changes, none
+incompatible).
+
+## Changes
+
+### Added
+
+- **`device.Config.Authorize`** (`device.Authorizer`, `device.Request`,
+  `device.Operation` with `OpConnect`, `OpRead`, `OpWrite`, `OpPrmBegin`,
+  `OpPrmEnd`, `device.SubmoduleRef`): a supplemental decision point. It
+  runs after the device's own checks and before any effect, on the RPC
+  worker of the request. A Connect is decided before the device reserves
+  anything and before an AR it would replace (rerun) is touched;
+  `Request.Replaces` names that AR, and a refused rerun leaves it as it
+  was. A `*pnio.StatusError` selects the answer; any other error answers
+  a Read or Write "access denied" and a Connect or Control CMRPC "state
+  conflict". A decision that panics, calls `runtime.Goexit`, or allows
+  after its context ended or its AR closed refuses
+  (`device.ErrDecisionFailed`, `device.ErrLateDecision`). A Connect's
+  decision has the Connect's CM activity timeout as its deadline. Release
+  is not asked. nil allows everything, as before.
+- **`dcp.Policy.Authorize`** (`dcp.SetRequest`, `dcp.RefusalError`,
+  `dcp.AuditDenied`): a decision per Set block (name, IP suite, DHCP
+  options, Signal, ResetToFactory, FactoryReset, unknown blocks) after the
+  read-only mode and before the station; the transaction brackets are
+  not asked. A `*dcp.RefusalError` selects the BlockError, any other error
+  answers "SET not possible by local reasons"; a panic, a
+  `runtime.Goexit` or an allow after `Close` refuses. Each refusal is
+  audited as `AuditDenied`. `device.Config.DCPPolicy` passes it on.
+- **`device.Config.Events`** (`device.Event`, `device.EventKind` with
+  `EventDecided` and `EventConnectRefused`): each decision of `Authorize`
+  and each Connect the device answered with an error status, typed, with
+  the source address, the AR UUID, the AR's ID and the record's address,
+  called synchronously; an observation that panics or ends its goroutine
+  changes nothing.
+- **`device.ARInfo.ID`**: a number per AR that the device never reuses
+  while it runs (an AR UUID is reused by a rerun); the key of `Event` and
+  `Stats`.
+- **`(*device.Device).Stats`** (`device.Stats`, `device.ARStats`): the DCP
+  responder's and RPC server's counters, the cyclic frames for no AR, and
+  per IOCAR its consumer counters (frames from another source, stale,
+  malformed, watchdog expiries) and provider counters.
+- **`(*device.Device).AbortAR`**: abort one AR (reason `AbortUser`), the
+  way the application ends a grant it gave.
+
+### Changed
+
+- Every method of a configured `device.Handler` and `profinet.Metrics`,
+  `device.Config.ApplyIP` and `SetDHCP`, the Set methods of a `dcp.Station`
+  and `dcp.Policy.Audit`, and the controller's `OnState`, `OnAlarm` and
+  `Metrics` run on a goroutine of their own while the library's goroutine
+  waits. One that panics or calls `runtime.Goexit` is logged, and the
+  library goes on: a deciding method refuses (`ReadRecord` "read error",
+  `WriteRecord` "write error", `PrmEnd` aborts the AR as an error does,
+  `ResetToFactory` and the DCP station "SET not possible by local
+  reasons"), a reporting one counts as returned. Before, a panic ended the
+  process, and a `runtime.Goexit` ended the goroutine: a `StateChanged`
+  that did so during a Connect left an AR open that nothing ended, a
+  `WriteRecord` left the controller's RPC activity busy, and a DCP
+  callback stopped the responder.
+- The documentation of `device.RecordRequest.Modeled` and
+  `Handler.WriteRecord` says what the device does: it stores a model
+  record after `WriteRecord` returns nil, not before.
+- The documentation of `profinet.FieldLogger` and `ContextLogger` says
+  what the library uses: `FieldLogger` for the DCP audit event only,
+  `ContextLogger` not yet. OBSERVABILITY.md no longer says that
+  `OnAlarm` runs after the acknowledgement (it runs before), and names the
+  stage of the device's `OnConnect` and `OnRecord` (the answer decided,
+  before it is sent).
+- Policy pin 1.7 (`.otfabric/policy.yaml`, the docs workflow at
+  otfabric-policy v1.7.0, AGENTS.md).
+
+### Breaking
+
+None in the API. Behaviour: an application that relied on a panic in a
+`Handler`, `Metrics`, DCP station or controller callback ending the
+process now gets a log line at Warn and a refusal instead. A consumer
+that wants the process to end on such a failure ends it itself.
+
+### Tests
+
+- Refuse-all sweeps: every record index 0x0000–0xFFFF on the DAP, the
+  interface, a port and an IO submodule, read and written in process, and
+  a Read, ReadImplicit, Write and WriteMultiple on the wire: each
+  "access denied", none reaches the handler, the records, I&M and port
+  state unchanged (`TestAuthorizeRecordSweep`); every DCP option with
+  suboption 1 and every suboption of IP, Device, DHCP and Control: no
+  station call, each audited as denied (`TestAuthorizeRefusesEverySetBlock`).
+- A refused Connect, a status selected by the decision, the events of both
+  (`TestAuthorizeConnectRefused`); a refused rerun keeps the old AR
+  (`TestAuthorizeConnectBeforeRerun`); a refused PrmEnd and PrmBegin
+  (`TestAuthorizeControl`); an allowed write, the copy of its data and the
+  shared key of decision and AR, with an Events callback that panics
+  (`TestAuthorizeRecordAllowed`); a status selected for a refused read
+  (`TestAuthorizeRecordStatus`); a Connect refused because the AR it would
+  replace changed while it was decided
+  (`TestAuthorizeConnectReplacedMeanwhile`); a device `Metrics` that
+  panics (`TestMetricsFailureChangesNothing`).
+- Panics and `runtime.Goexit` in the decisions (`TestAuthorizeFailures`
+  in device and dcp), in every `Handler` method, `ApplyIP` and `SetDHCP`
+  (`TestGuardedHandler`), in a `StateChanged` during a Connect and a
+  `WriteRecord` (`TestHandlerGoexitKeepsDevice`), in the DCP station and
+  Audit (`TestStationAndAuditFailures`), in every `Metrics` method
+  (`internal/guard.TestMetrics`) and in the controller's `OnState` and
+  `OnAlarm` (`TestCallbackFailures`).
+- Late allows: a Read decided after `AbortAR` ended its AR, a Connect
+  decided after its deadline (device `TestAuthorizeLateAllow`), a Set
+  decided after the responder closed (dcp `TestAuthorizeLateAllow`); none
+  starts, and nothing happens while the decision blocks.
+- `TestCyclicPathAllocatesNothingUnset`: with nothing configured, building
+  the input C_SDU and storing the output C_SDU allocate nothing
+  (`testing.AllocsPerRun`, go1.27.4 darwin/arm64). `TestStatsAndKeys`
+  checks the counters under the AR's key.
+
+---
+
+## v0.25.0
+
+**Date:** 2026-11-24
+**Previous release:** v0.24.0
+
+## Summary
+
+Device fixes found by comparing go-profinet with rt-labs p-net v2.0.0: the
+IO-Device's LLDP TTL is 21 s, an unchanged diagnosis no longer adds an
+entry and an alarm, and a diagnosis alarm's AlarmSpecifier advertises a
+fault only when a fault diagnosis is active. The audit of p-net's fixed
+issues found three defects (alarm sequence numbers after a failed send,
+port checks kept across ARs, RPC fragments in mixed byte order). The
+device now honours the MRP domain check and the MRP timers a controller
+writes, within the 200 ms and 500 ms profiles.
+
+## Changes
+
+### Added
+
+- **`alarm.Endpoint.Start` and `alarm.Transfer`**: a DATA PDU the
+  endpoint owns from its first transmission to its ACK, its timeout or
+  `Close`; the context of `Start` bounds only what comes before the PDU
+  is on the wire. `Send` is unchanged, except that waiting for an
+  earlier PDU now also ends with its context.
+- **`mrp.Config.Validate`**: the checks of `mrp.New`, without starting
+  an entity.
+- **`mrp.Profile.TestShortInterval`**: MRP_TSTshortT, the interval of the
+  manager's additional test after a client's LinkChange (see Changed).
+- **`lldp.AgentOptions.TTL`**: the TTL announced, in place of
+  `TTLFactor` × `Interval`, in whole seconds within 1..65535. Without it
+  the default stays 20 s (4 × 5 s).
+- **`lldp.MRPPortStatus`**, `Frame.MRPPortStatus`, `LocalInfo.MRP` and
+  `MRRTOff`/`MRRTConfigured`/`MRRTUp`: the PROFINET MRP port status TLV
+  (subtype 4: MRP domain UUID and MRRT state, Wireshark's layout), decoded
+  and sent. Before it was kept as a raw TLV in `Frame.Other`.
+- **Device: PDInterfaceMrpDataCheck (0x8051), MRP_DomainUUID check**: the
+  ring ports announce the device's MRP domain in LLDP, and a ring port
+  whose neighbor announces another domain reports a remote mismatch
+  diagnosis with extended error type 0x8004 ("Peer MRP domain mismatch",
+  Wireshark; p-net's check). The record is stored and read back. The
+  MediaRedundancyManager check, reserved bits, another domain and block
+  version 1.1 are refused.
+
+### Changed
+
+- **MRP manager: the additional test after a LinkChange**: a client's
+  MRP_LinkDown or MRP_LinkUp makes the manager send its test frames at
+  once and again after MRP_TSTshortT, then at MRP_TSTdefaultT, as
+  IEC 62439-2:2016 Table 45 (ADD_TEST, TestRingReq(MRP_TSTshortT))
+  states; a further LinkChange before the test timer expires, MRP_LinkUp
+  or MRP_LinkDown, asks for none. New field `mrp.Profile.TestShortInterval`
+  (10 ms in `Profile200`, 30 ms in `Profile500`; zero: no additional test,
+  and an MRP_LinkUp makes the manager test at once, as before). Before,
+  the manager waited for the next default interval after an MRP_LinkDown.
+- **MRP test intervals are kept**: the manager's tests (and an automatic
+  manager's monitoring) are timed by a timer set to the next test, not
+  by the link polling tick. Before, every interval was rounded up to a
+  tick: `Profile200` tested every 30 ms instead of 20 ms and `Profile500`
+  every 60 ms instead of 50 ms, which lengthened the detection of an open
+  ring (MRP_TSTNRmax intervals) by half and a fifth. The medians measured
+  on a development machine are now within about 1 ms; a general-purpose
+  OS gives no bound on a single interval.
+- **Device: written MRP timers are applied**: the timers of a written
+  MrpManagerParams/MrpClientParams select `mrp.Profile200` or
+  `mrp.Profile500` (units from Wireshark: MRP_TOPchgT in 10 ms, the
+  others in ms; MRP_TSTshortT 10/30 ms from microchip-ung/mrp), and the
+  entity restarts with it, MRP_TSTshortT included; any other set of timers is refused with
+  "feature not supported" and changes nothing. All-zero timers keep the
+  profile (the go-profinet controller writes MrpManagerParams with the
+  priority alone). A changed manager priority alone now restarts the
+  entity; before, it was stored but not applied.
+
+- **Device LLDP TTL**: the device's agents announce 21 s with the default
+  5 s interval (was 20 s); another `LLDPInterval` keeps four intervals. 21 s is p-net v2.0.0's `PF_LLDP_TTL`, whose release notes cite
+  the PROFINET test specification (not read here).
+- **`device.AddDiagnosis` keeps a set** (p-net issue 2729): a diagnosis is
+  identified by channel, channel group, direction, error type and extended
+  error type, as p-net's `pf_diag_find_entry`. An identical active
+  diagnosis changes nothing, sends no alarm and returns nil, also without
+  an AR (before: a second entry and alarm, or `ErrInvalidState`). One with
+  other values (severity, channel type, `ExtAddValue`, `Qualifier`)
+  replaces the active one and is reported with two alarms: the new one
+  appears, the old one disappears with others remaining. Check and update
+  are one step under the device lock; concurrent identical calls record
+  one entry.
+- **Diagnosis AlarmSpecifier** (p-net issue 2727): ChannelDiagnosis,
+  SubmoduleDiagnosisState and ARDiagnosisState are set when one of the
+  submodule's active diagnoses is a fault (Maintenance 0, or qualified with
+  a fault qualifier bit), and none of them otherwise. Before, every
+  diagnosis alarm set ChannelDiagnosis, and every appearing one all three,
+  so a maintenance-required or -demanded diagnosis advertised a fault.
+- **`device.RemoveDiagnosis` reports every diagnosis it removes**: one
+  alarm each ("disappears, others remain"), the last "disappears" in a
+  DiagnosisDisappears alarm when none remains. Before, it removed every
+  diagnosis of the channel and error type but reported only one.
+- **Diagnosis reports are ordered and retried**: `AddDiagnosis` and
+  `RemoveDiagnosis` report in the order they change the state (each waits,
+  within its context, for the previous one's alarms); an alarm that is not
+  delivered while the AR lives is owed and sent first by the next
+  diagnosis call of the submodule, an identical `AddDiagnosis` included.
+  Before, a removal's alarm could overtake the addition it undid, and an
+  undelivered "disappears" of a replacement was never sent.
+- **Alarms of one priority wait for the previous AlarmAck** (`SendAlarm`,
+  diagnosis alarms), as p-net's alarm machine (`pf_alarm.c`) sends them,
+  also when the caller of the previous one stopped waiting (its context
+  ended): it stays outstanding until its AlarmAck, the end of the AR or
+  the device's AlarmAck timer. Before, a second alarm could go out
+  while the first awaited its AlarmAck.
+- **Diagnosis alarms stay with their AR**: the alarms of a diagnosis
+  operation go to, and are owed to, the AR that owned the submodule when
+  the operation changed the state; a repeated `RemoveDiagnosis` retries
+  owed alarms instead of returning `ErrNotFound`. Alarms owed to an AR
+  that is out of the Data state for a while (after a PrmBegin) stay owed
+  to it, so the repeated call sends them once it is back; before, they
+  were dropped and the repeat returned `ErrNotFound`. A diagnosis alarm
+  the controller received whose AlarmAck the caller did not wait for is
+  no longer owed; before, the next operation sent it a second time.
+- **Qualified diagnoses** are sent and served as QualifiedChannelDiagnosis
+  (USI 0x8003); the `Qualifier` was dropped before.
+- README: the p-net column describes v2.0.0 (MRP client, S2, Device
+  Access, dynamic reconfiguration, PrmBegin/PrmEnd, Combined Object
+  Container, PA profile, multicast pruning), from its release notes and
+  source; the interop evidence stays against p-net `ea5e554`, which
+  profinet-interop v0.15.0 builds.
+
+### Fixed
+
+- **A transmitted alarm belongs to its AR** (device): an alarm whose
+  caller's context ended after its transmission and before the
+  transport ACK was owed as well as pending in the endpoint, so the
+  controller could receive it twice and the AlarmSpecifier sequence
+  numbers showed a gap. The device now sends with `alarm.Endpoint.Start`:
+  an alarm that never left gives its sequence number back and is owed;
+  one that left stays the outstanding alarm of its priority, not owed,
+  until its AlarmAck, a transport timeout (the AR is aborted) or the end
+  of the AR.
+- **No alarm before the AlarmAck of the one before** (device): the
+  AlarmAck timer (`AlarmAckTimeout`, 5 s at least) freed the priority, so
+  the next alarm could go before a late AlarmAck, and a diagnosis alarm
+  whose AlarmAck was late was owed and sent again. The timer now only
+  bounds the caller's wait (`ErrTimeout`); the alarm stays outstanding,
+  as p-net keeps ALPMI in W_ACK. A late AlarmAck, positive or negative,
+  ends it; a refused one is logged and not resent.
+- **Port evaluations record only what is current** (device): a port
+  check evaluation that ran across a Connect reset, a check rewrite or
+  an MRP domain change could add the old result's mismatch diagnosis,
+  with its alarms, after the change. It now records its result in one
+  step, and only if nothing it read changed; the Connect does not wait
+  for it.
+- **The MRP entity recovers by itself** (device): after a write whose
+  entity did not start and whose restore failed too, no entity ran
+  until a controller wrote the configuration again. A start failure of
+  the moment is now retried with a backoff (200 ms to 30 s) until the
+  entity runs, a newer configuration is written, the configuration is
+  found unable to run (`ErrInvalidConfig`) or the device closes. A
+  configuration `mrp.New` refuses is refused before the running entity
+  stops. The ring ports keep their state until an entity runs.
+- **Alarm sequence numbers after a failed or cancelled send**
+  (`alarm.Endpoint.Send`): a DATA PDU whose first transmission failed
+  (link down) or whose `Send` was cancelled while it awaited its ACK used
+  up its sequence number; the peer then refused every later alarm as out
+  of sequence, and the next alarm aborted the AR. A PDU that never left
+  gives its number back; a sent, cancelled one stays pending and the next
+  `Send` retransmits it first. Found auditing p-net issue 2701.
+- **A pending alarm PDU owns its payload** (`alarm.Endpoint.Send`): the
+  endpoint keeps a copy of the VarPart; before, a caller that reused its
+  buffer after a cancelled `Send` changed what the retransmission sent.
+- **An alarm endpoint whose DATA PDU timed out sends no further DATA PDU**:
+  `Send` returns `ErrInvalidState` (the AR is to be aborted; `SendErr`
+  still works). Before, the next `Send` used the next sequence number
+  after a PDU the peer may never have received.
+- **A refused Connect leaves the port checks as they were**: the PDev
+  reset of an IOCAR's Connect is undone when the Connect is refused after
+  it (an abort while the AR is built, no FrameID, no alarm endpoint).
+  Before, the refused Connect erased the checks, adjustments and mismatch
+  diagnoses another controller had written.
+- **DCP Set of IP/Parameter must be 12 octets**: a longer block is
+  refused with "set not possible" and changes nothing; before, the first
+  12 octets were applied and the rest ignored.
+- **Port checks no longer outlive their AR**: an IOCAR's Connect resets
+  the PDPortDataCheck, PDPortDataAdjust and remote mismatch diagnoses of
+  the DAP ports it takes (p-net's `pf_pdport_reset_ar`). Before, a stale
+  check was reported in the next controller's ModuleDiffBlock and a stale
+  NoLLDP boundary kept LLDP off. Found auditing p-net issue 2728 (the
+  inverse defect: p-net reset every port at every Connect).
+- **MRP port adjustments wait for an interface adjustment in progress**:
+  a PDPortMrpDataAdjust is checked against the domain an adjustment
+  leaves, after its rollback. Before, one written by another AR during a
+  refused adjustment was checked against the refused domain and stored.
+- **A refused PDInterfaceMrpDataAdjust changes nothing**: when the MRP
+  entity of the new configuration does not start, the previous records,
+  configuration and entity are restored. Before, the write was refused
+  but its role, domain, priority and timers stayed recorded with no
+  entity running. When the previous entity does not start either, the
+  configuration is still restored with no entity running, and writing it
+  again starts its entity; before, a write of the same configuration was
+  accepted as changing nothing and no entity ran.
+- **No MRP is advertised without an entity**: when neither a new MRP
+  entity nor the previous one starts, the ring ports send no MRP port
+  status, PDInterfaceMrpDataReal reports the role off and the domain
+  check reports nothing. A PDInterfaceMrpDataCheck written while an
+  adjustment replaces the entity waits for it, so a rollback no longer
+  discards it.
+- **The MRP domain check follows the domain**: a PDInterfaceMrpDataAdjust
+  that changes the MRP domain drops the PDInterfaceMrpDataCheck of the
+  old one, and the check compares the neighbor with the domain it names.
+  Before, the check stayed and compared with a domain it did not name.
+- **Fragments in mixed byte order are refused** (`rpc`): a fragment whose
+  DRep byte order differs from the first is `ErrMalformed` (the server
+  answers a REJECT); before, the body was read in the last fragment's
+  order. Audit of p-net issue 2275.
+
+### Breaking
+
+- Behaviour only: a repeated identical `AddDiagnosis` returns nil and
+  sends nothing; a changed one sends two alarms; the AlarmSpecifier of
+  maintenance diagnosis alarms has no fault bits; a controller's LLDP
+  neighbor table keeps the device one second longer; a `SendAlarm` may
+  wait, within its context, for the AlarmAck of an earlier alarm of its
+  priority whose caller gave up; a repeated `RemoveDiagnosis` returns nil
+  instead of `ErrNotFound` when it delivers owed alarms; a controller that
+  reconnects with a new IOCAR writes its port checks again (they are no
+  longer kept from the previous AR); fragmented RPC calls in mixed byte
+  order are refused; `alarm.Endpoint.Send` after a timed-out DATA PDU
+  returns `ErrInvalidState`; a DCP Set of an IP/Parameter longer than 12
+  octets is refused; a PDInterfaceMrpDataCheck with the domain bit is
+  accepted (it was refused), and a PDInterfaceMrpDataAdjust whose timers
+  are not those of the 200 or 500 ms profile is refused (they were
+  ignored); a decoded MRP port status TLV is in `Frame.MRPPortStatus`, no
+  longer in `Frame.Other`. An alarm without AlarmAck keeps its priority
+  until its AR ends: a `SendAlarm` after it waits, within its context,
+  instead of going out after the AlarmAck timer; an alarm whose caller
+  gave up after `AlarmAckTimeout` returns an error matching
+  `ErrTimeout` and is no longer re-sent as owed.
+
+### Evidence
+
+Regression tests that fail before the change: `TestDeviceLLDPTTL` (TTL 20,
+want 21), `TestDiagnosisIdempotent` (a second alarm for an identical
+diagnosis), `TestDiagnosisAlarmSpecifier` (specifier 0xA800 for a
+maintenance-required diagnosis), `TestDiagnosisWithoutAR` (32 concurrent
+identical adds recorded 32 entries), `TestDiagnosisRecordQualified` (the
+qualifier dropped); `TestDiagnosisIdempotent` also checks one alarm per
+removed diagnosis. `TestDiagnosisOrder` (a removal's alarm before the
+addition's), `TestDiagnosisOwed` (the undelivered alarm never sent) and
+`TestAlarmsSerializedToAck` (a second alarm before the first AlarmAck),
+`TestAlarmOutstandingAfterCancel` (the same after a cancelled wait),
+`TestRemoveDiagnosisRetry` (`ErrNotFound`, the alarm never retried) and
+`TestOwedDiagnosisStaysWithItsAR` (the new AR received the old one's
+alarm) fail before the change; `TestARDiagnosisStateScope` pins the
+per-submodule ARDiagnosisState. `TestSendAfterTransmitFailure` and
+`TestSendAfterCancelledSend` (the next alarm timed out),
+`TestPDevResetOnConnect` (a stale mismatch after the Connect) and
+`TestReassemblyMixedDRep` (mixed byte order reassembled) fail before
+their fixes, and so do `TestSendPendingOwnsPayload` (the retransmission
+sent the caller's later bytes), `TestSendAfterTimeoutIsTerminal` (a DATA
+PDU sent after the timeout), `TestPDevResetUndoneOnRefusedConnect` (the
+checks erased by a refused Connect) and `TestResponderSetIPLength` (a
+13-octet IP parameter applied); `TestSendPendingTimeout` checks the
+pending PDU is dropped after its retries. `TestMRPDomainCheck` and
+`TestMRPCheckRefused` (the check refused with 0xA9) and
+`TestMRPAdjustTimers` (no profile applied) fail before the MRP change,
+`TestMRPAdjustRollback` (a refused write left its configuration and no
+entity), `TestMRPCheckLifecycle` (the old domain's check kept),
+`TestMRPCheckDuringAdjustRollback` (a concurrent check write discarded)
+and `TestMRPRestoreFails` (the domain advertised with no entity) before
+their fixes, `TestAdditionalTest` (mrp; the first test came 519 ms after
+a LinkChange, at the default interval) before the additional test,
+`TestAdditionalTestEvents` (a LinkUp while ADD_TEST was set tested at
+once) and `TestProfileTestTiming` (the intervals rounded up to the
+polling tick) before their fixes, and `TestMRPRestoreFails` (the same
+configuration rewritten started no entity) before its fix;
+`TestMRPRestoreFailsBlocked` shows the forwarding state kept, with the
+controller outside the ring; `TestOwedWhileNotInData`,
+`TestOutstandingDiagnosisNotOwed` and
+`TestMRPPortAdjustDuringAdjustRollback` fail before their fixes;
+`TestWrittenProfile` covers each field and the extreme values,
+`TestMRPPortStatusTLV` the TLV against its layout, and e2e
+`TestMRPRecords` the records through the controller.
+After the follow-up review: `TestAlarmCancelledBeforeTransportAck` (the
+transmitted alarm owed), `TestAlarmNotTransmittedGivesBackSequence` (a
+gap in the sequence numbers), `TestAlarmAckLaterThanTimer` (the late
+alarm owed and the next one sent first) and
+`TestAlarmOutstandingTransportTimeout` fail before the change, checked
+against v0.25.0 #134; `TestAlarmLateNegativeAck` pins the late refusal.
+`TestPDevStaleEvalAfterConnectReset` (the old mismatch owed to the new
+AR) and `TestPDevStaleEvalAfterCheckRewrite` (a stale mismatch added and
+removed) fail without the generation check;
+`TestMRPRecoversAfterDoubleFailure`, `TestMRPRecoveryYieldsToNewerConfig`
+and `TestMRPRecoveryStopsOnPermanentFailure` fail without the recovery,
+`TestMRPRecoveryStopsAtClose` and `TestMRPRoleValidatedBeforeStop` cover
+Close and the prevalidation, and the `alarm` `TestStart*` tests the
+Transfer. `TestAlarms` now expects the next alarm to wait for an
+outstanding one. The CHK_RC LinkChange rows of IEC 62439-2 are in no
+public preview; docs/research/PNET-V2-MRP.md records the evidence per
+transition, and nothing changed there. The
+behaviour follows p-net v2.0.0's source; it is not
+tested against p-net v2.0.0, PI's test bundle or a PLC.
+
+---
+
+## v0.24.0
+
+**Date:** 2026-11-24
+**Previous release:** v0.23.0
+
+## Summary
+
+Configurable GSDML submodules can be configured and resolved:
+`gsdml.NewConfiguration` makes the default configuration of a device
+access point, `Plug`, `Select` and `ClearSubslot` choose modules and the
+configurable submodule of each subslot, and `Resolve` returns a validated
+`model.Device` with the right APIs, subslots, IO lengths and parameter
+defaults. `ToModel` is unchanged: it stays the configuration without
+choices and still refuses one that needs configurable submodules.
+
+## Changes
+
+### Added
+
+- **`gsdml.Configuration`** (`gsdml/config.go`):
+  - `NewConfiguration(doc, dapID) (*Configuration, error)`: the default
+    configuration, the modules `ToModel` plugs and each configurable
+    submodule in the subslots it is fixed in, else used in.
+  - Inspection: `DAP() []SubmoduleOption`, `Modules() []ModuleOption`,
+    `Module(slot) (string, bool)`, `Slots() []uint16`;
+    `SubmoduleOption.Allows(subslot) bool`.
+  - Choices: `Plug(slot, moduleID)`, `PlugIdent(slot, ident)`,
+    `Unplug(slot)`, `Select(slot, subslot, submoduleID)` (slot 0 is the
+    DAP), `ClearSubslot(slot, subslot)`.
+  - `Resolve() (*model.Device, error)`: the model, checked by
+    `model.Device.Validate`. Without configurable submodules it is
+    `ToModel`'s model.
+  - `SubmoduleOption`: a configurable submodule (`SubmoduleItem` or
+    `PortSubmoduleItem` of the `SubmoduleList`) with its converted
+    `model.Submodule`, its reference's subslot attributes, its default
+    subslots and why it cannot be placed (`Err`). `ModuleOption`: a module
+    reference with its module, slot attributes, `PhysicalSubslots`,
+    configurable submodules and `Err`.
+  - The rules: fixed submodules cannot be cleared, replaced or moved; used
+    ones are the default, replaceable within `AllowedInSubslots` (without
+    it, where fixed or used) and removable; `PhysicalSubslots` bound the
+    configurable subslots; a subslot several references use by default
+    needs a choice; a module fixed in a slot cannot be unplugged or
+    replaced; each plugged module has its own choices; a module or
+    submodule referenced more than once is placed by the reference that
+    applies to the slot or subslot (fixes, else uses, else first allows
+    it), without combining the references' attributes. The reading mirrors
+    `ToModel`'s for slots and is not checked against PI's specification or
+    an engineering tool (LIMITATIONS.md). Errors: ERRORS.md, GSDML
+    configurations.
+- **Catalog** (`gsdml/schema/catalog.json`, generated types):
+  `SubmoduleList.PortSubmoduleItems`, `DeviceAccessPointItem.PhysicalSubslots`.
+- **`gsdmlcorpus`**: per DAP a `config` object (the default
+  configuration's outcome, with `invalid_config` for a needed choice; the
+  configurable submodules and ports it plugs and has in its catalog;
+  whether it is `ToModel`'s plugged configuration; the outcome of
+  `PlanParameters` with Defaults on it), their totals in the summary's
+  fidelity and a section in the matrix.
+
+### Changed
+
+- **`gsdml.SubmoduleParameters`** describes the records of a configurable
+  submodule (a `SubmoduleItem` a reference of the DAP or module names)
+  after the virtual ones, where it returned `ErrNotFound`.
+- **`gsdml.PlanParameters`** plans the records of a resolved model's
+  configurable submodules, refusing one in a subslot its reference does not
+  allow or outside the `PhysicalSubslots` (`ErrInvalidConfig`), and skips a
+  configurable port of the DAP as it skips a built-in one.
+- **Validation of the `SubmoduleList`**: a `PortSubmoduleItem` there is
+  validated (it was kept as unknown content); `PortSubmoduleItem`
+  `SubslotNumber` is optional in the catalog, and `Check` reports, as
+  structure errors, one missing on a built-in port (as before), one given
+  on a port of the `SubmoduleList` and a `SubmoduleList` without items,
+  as the reference schemas state.
+
+### Breaking
+
+- `gsdml.CatalogSHA256` has a new value, because the catalog changed
+  (`SubmoduleList.PortSubmoduleItems`, `DeviceAccessPointItem`
+  `PhysicalSubslots`, `PortSubmoduleItem` `SubslotNumber` optional). It is
+  the only API change gorelease reports as incompatible (`-base=v0.23.0
+  -version=v0.24.0`: valid).
+- Behaviour: `SubmoduleParameters` returns the records of a configurable
+  submodule where it returned `ErrNotFound`; `Check` reports a port with
+  `SubslotNumber` in the `SubmoduleList` and an empty `SubmoduleList` as
+  structure errors.
+
+Consumer assessment: no direct consumer (profinetctl, profinet-interop's
+`own/go-profinet`) reads `CatalogSHA256`. profinetctl calls `Check` and
+`PlanParameters`; its test suite passes against this change. A document
+with the new structure errors gets them in `profinetctl gsdml check`.
+
+### Evidence
+
+On the local corpus of 249 public GSDML files (779 device access points)
+the default configuration resolves for 778: all 68 that `ToModel` refuses
+for a configurable submodule (plugging 347 configurable submodules, 45 of
+them ports), and 710 of the 711 it converts, each to `ToModel`'s plugged
+configuration; the other one's `ToModel` model fails
+`model.Device.Validate`, which `Resolve` applies. 238 of the converted DAPs
+gain the catalog modules `ToModel` left out. That result stays local, like
+the corpus. An e2e test connects a go-profinet controller and device built
+from resolved models: two slots of one module with different submodules,
+records of a configurable submodule planned, written and read back, and a
+two-port device whose second port is configurable.
+
+---
+
+## v0.23.0
+
+**Date:** 2026-11-24
+**Previous release:** v0.22.1
+
+## Summary
+
+`gsdml.ToModel` no longer converts a device access point whose
+configuration needs configurable submodules (`UseableSubmodules`), which
+the model cannot hold: it returned a model without them. `AnalyzeModels`
+reports every configurable submodule and the catalog modules `ToModel`
+leaves out, with why. Parsing, validation and inspection are unchanged.
+
+## Changes
+
+### Changed
+
+- **`gsdml.ToModel` and configurable submodules:**
+  - **Refused:** a DAP whose own `UseableSubmodules` or those of a module
+    it plugs have a reference with `FixedInSubslots` or `UsedInSubslots`
+    fails with `ErrUnsupported`, naming the DAP or module and the
+    submodule.
+  - **Left out of the catalog:** a module only in the catalog that needs
+    one; plugging it from the catalog is then not possible.
+  - **Unchanged:** optional references (only `AllowedInSubslots`, even a
+    single subslot) are left out of the model, as before; a
+    `SubmoduleList` no reference names is not read; malformed subslot
+    attributes of a reference fail with `ErrMalformed`.
+- **`gsdmlcorpus`**: per DAP `configurable_submodules`,
+  `required_submodules` (in the selected configuration: the DAP and its
+  plugged modules), `catalog_required_submodules` (in modules only in the
+  catalog) and `omitted_modules`, their totals in the summary's fidelity,
+  and a row and a sentence in the matrix; an omitted module is not among
+  a DAP's failures.
+
+### Added
+
+- **`gsdml.AnalyzeModels`**:
+  - `ModelReport.ConfigurableSubmodules` and
+    `ModuleReport.ConfigurableSubmodules`: the references, each a
+    `SubmoduleRef` with `Required`, `ConfiguredSubslots`, `Outcome` and
+    `Error`. Its outcome is `unsupported` (required), `malformed` or the
+    new `OutcomeOmitted` (optional, left out), never `converted`: no
+    configurable submodule is in a model.
+  - `ModuleReport.Omitted`: the module is left out of `Catalog`; it does
+    not block the DAP.
+  - `ModelReport.OmitsSubmodules` and `OmitsModules`.
+
+### Breaking
+
+`ToModel` returns `ErrUnsupported` for files it converted before. On the
+local corpus of 249 public GSDML files, 68 of the 779 device access
+points are refused (22 for the DAP's own submodules, 46 for a plugged
+module's, every one with `FixedInSubslots` or `UsedInSubslots`), and 238
+of the 711 that convert have a smaller catalog. That result stays local,
+like the corpus. A caller that plugs modules from `Catalog` by ident
+(profinetctl's `--plug`) no longer finds an omitted module;
+`AnalyzeModels` says why.
+
+---
+
+## v0.22.1
+
+**Date:** 2026-11-23
+**Previous release:** v0.22.0
+
+## Summary
+
+The GSDML corpus run (`internal/cmd/gsdmlcorpus`, `make gsdml-corpus`)
+checks, for every device access point `ToModel` converts, that the model
+keeps the addresses of its plugged configuration: each submodule's API,
+slot, subslot and SubmoduleIdentNumber, and the record indexes of its
+parameter records. No library API or behaviour changes.
+
+## Changes
+
+### Added
+
+- **`gsdmlcorpus` address check**: per converted DAP an `addresses`
+  object (`gsdml-corpus-result-v1`):
+  - **What it compares:** the file's submodule addresses and record
+    indexes, read from its attributes, against those a device built from
+    the model serves (`model.Device.Each`).
+  - **What it counts:** lost, extra and changed addresses; lost and extra
+    record indexes; collisions (two submodules at one address, or a record
+    index twice in a submodule), with up to ten samples of each kind.
+  - **Summary and matrix:** the summary's fidelity totals them, and the
+    matrix has an Addresses table.
+  - **Not independent:** the expected side takes the slots from
+    `AnalyzeModels` and, without FixedInSubslots, ToModel's subslot rule
+    (docs/TESTING.md).
+
+### Changed
+
+- **`gsdmlcorpus` exit status**: 1 when a converted DAP's model loses,
+  adds or changes an address or a record index, or when the file's
+  addresses of a converted DAP cannot be read, or its report has no model. The results are still
+  written. It was 0 for every finished run.
+
+### Breaking
+
+None. `gsdmlcorpus` is an internal command, not part of the module's API.
+A script that runs `make gsdml-corpus` sees exit status 1 where the check
+fails. On the local corpus of 249 public GSDML files, all 779 converted
+device access points keep their 4134 submodule addresses and 801 record
+indexes, with no collision. That result stays local, like the corpus.
+
+---
+
+## v0.22.0
+
+**Date:** 2026-11-23
+**Previous release:** v0.21.0
+
+## Summary
+
+Parameter records in the profile range 0xB000–0xBFFF, the record indexes
+of a subslot that Wireshark's PNIO dissector classifies as "Reserved for
+Profiles (subslot specific)": a model and a GSDML file may have them,
+the controller writes them at Connect, the device serves and writes them,
+and the Handler gets the ones the model does not have, as it gets user
+records. Three IO-Link Wireless master GSDML files of the corpus (six
+device access points) declare records at 0xB600, 0xB701–0xB703 and 0xB900;
+`ToModel` refused them, it converts them now. The interop suite checks the
+values tshark decodes from a Write of 0xB600 in API 0x4E01, against
+profinet-interop v0.11.0; no independent device accepts such a record.
+
+This is generic, API-aware transport of profile records and GSDML
+parameterization with them, not an implementation of a profile: what
+PROFIdrive's parameter access (0xB02E, 0xB02F, a request/response
+protocol) or IO-Link defines for its records is the application's
+(`Handler`). The tshark check shows the header values and that the
+record's octets end the frame, not that tshark interprets them.
+
+## Changes
+
+### Added
+
+- **`pnio.Index.IsSubslotProfileIndex`** (0xB000–0xBFFF) and
+  **`pnio.Index.IsSubmoduleRecordIndex`** (the user range or the profile
+  range: the indexes of a submodule's own records). `IsUserIndex` is
+  unchanged: the two categories stay apart.
+
+### Changed
+
+- **`model.Device.Validate`** accepts a record in 0xB000–0xBFFF; an index
+  in 0x8000–0xAFFF or 0xC000–0xFFFF is still refused, with the message
+  "outside 0..0x7FFF and 0xB000..0xBFFF".
+- **`gsdml.ToModel`** converts a `ParameterRecordDataItem` of the profile
+  range (Length, Consts, Refs, defaults, as a user record); one of the
+  other ranges above 0x7FFF is still `ErrMalformed`. `FromModel` writes
+  it.
+- **`gsdml.Check`**: the `record-index` warning is for a record outside
+  both ranges; the record rules (`parameter-record`, ValueItems,
+  TransferSequence, ...) now also check the records of the profile range,
+  which they skipped.
+- **Device**: a model record of the profile range is served by a read
+  and written like a user record (ReadOnly refuses, Length is checked, the
+  Handler is told with `Modeled`); a read or write of an index of the
+  range the model lacks goes to the Handler. Records in other ranges and
+  the device's own records (I&M, identification, diagnosis, ...) behave as
+  before.
+- The GSDML corpus run counts a converted DAP with a record of the
+  profile range under "converted" in its fidelity table.
+
+### Breaking
+
+Consumer assessment: a model or a GSDML file without records in
+0xB000–0xBFFF, and a Handler that ignores those indexes, see no change.
+
+- **`device.Handler.WriteRecord`** is called for a write of an index in
+  0xB000–0xBFFF that is not a model record; the device answered it
+  "invalid index" without calling the Handler. `NopHandler` still answers
+  "invalid index". A Handler that accepts every write it gets now also
+  accepts those.
+- **Accepted input**: a model with a record in 0xB000–0xBFFF, which
+  `Validate` refused, is valid, and a GSDML file with one, which `ToModel`
+  refused as malformed, converts: its records are written at Connect.
+- **`gsdml.Check`** of such a file has no `record-index` warning, and
+  may have record errors it did not report (the rules ran only on user
+  records).
+
+---
+
+## v0.21.0
+
+**Date:** 2026-11-23
+**Previous release:** v0.20.0
+
+## Summary
+
+APIData (index 0xF821), the record that lists the APIs of a device: a
+codec, the device's answer and `RecordClient.ReadAPIData`. A tool can now
+find a device's APIs before it reads RealIdentificationData (0xF000) for
+each. The interop suite checks p-net's answer and the APIs tshark decodes
+from the block, against profinet-interop v0.10.0.
+
+## Changes
+
+### Added
+
+- **`pnio.APIData`**, `Append` and **`pnio.DecodeAPIData`**: block
+  0x001A, version 1.0 (NumberOfAPIs, then one Unsigned32 API each), as
+  Wireshark's PNIO dissector reads it and p-net answers it. Another block
+  type or a truncated or longer body is `ErrMalformed`, another version
+  `ErrUnsupported`. A fuzz seed in `FuzzBlocks` and golden vectors (p-net's
+  answer and a two-API block).
+- **`controller.RecordClient.ReadAPIData`**: reads 0xF821 within an AR or,
+  with a nil AR UUID, implicitly.
+- `BlockAPIData.String()` is `APIData`.
+
+### Changed
+
+- The device answers a read of 0xF821, within an AR or implicitly, with
+  its APIs in ascending order, API 0 first; before, the index was the
+  application's (`Handler`), which answered "invalid index" by default.
+- Interop: `TestPnetController` reads APIData from p-net outside and
+  inside the AR; `TestCodecDecoders` adds an APIData read response with
+  APIs 0 and 0x4E01 to `codecs.pcap` and checks the values tshark decodes
+  (profinet-interop v0.10.0, contract 1.4, `fields`). `INTEROP_REF` is
+  v0.10.0.
+
+### Breaking
+
+Consumer assessment: the API changes are additions. One behaviour
+changes: a `device.Handler` that served index 0xF821 itself is no longer
+called for it; the device answers with the model's APIs. No otfabric
+consumer serves 0xF821 (profinetctl does not run a device).
+
+---
+
+## v0.20.0
+
+**Date:** 2026-11-23
+**Previous release:** v0.19.0
+
+## Summary
+
+A submodule carries its API (application process identifier), and the
+controller and the device address it by (API, slot, subslot) on the wire.
+API 0 stays the default: a model without APIs behaves as before. A model
+converted from GSDML keeps the `VirtualSubmoduleItem` `API`, which
+`ToModel` dropped before.
+
+## Changes
+
+### Added
+
+- **`model.Submodule.API`** (JSON `api`, left out for API 0) and
+  **`model.Device.APIs`**.
+- **`controller.RecordClient.ReadSubmoduleDiagnosis`**: the diagnosis of a
+  submodule of any API (`ReadDiagnosis` reads a subslot at API 0).
+
+### Changed
+
+- `model.Device.Expected` puts one API entry per API of a slot in the
+  slot's ExpectedSubmoduleBlockReq; `RealIdentification` groups the slots
+  by API, in API order.
+- The controller lists each IO data object in the IOCRs under its
+  submodule's API and writes `DeviceConfig.Parameters` (and
+  `Reparameterize`) at the API of the model's submodule in their slot and
+  subslot. A ModuleDiffBlock that reports a module missing in one API no
+  longer drops the module's submodules of other APIs.
+- The device routes records by (API, slot, subslot): a request for a
+  submodule in another API than its own, or in an API it has no submodule
+  of, is answered with "invalid area/API". Slot- and subslot-level
+  identification and diagnosis reads return the header's API only,
+  API-level reads (0xF000, 0xF00A–0xF00C) the header's API; AR- and
+  device-level reads are unchanged. The ModuleDiffBlock compares the API;
+  DiagnosisData and alarms carry the submodule's API.
+- `gsdml.ToModel` reads `VirtualSubmoduleItem` `API`; an API that is no
+  Unsigned32 is now `ErrMalformed`, a DAP submodule of an API other than
+  0 `ErrUnsupported`. `FromModel` writes the API of a submodule other than
+  API 0. On the local corpus of public GSDML files the same 773 device
+  access points convert as with v0.19.0; the 115 of them with a submodule
+  of another API in their plugged configuration now keep it.
+- `model.Device.Validate` refuses a DAP submodule of an API other than 0.
+- `gsdmlcorpus`: a converted DAP's `model_apis` and the summary's
+  `api_mismatch` (converted DAPs whose model's APIs are not those of their
+  plugged configuration).
+
+### Breaking
+
+Consumer assessment: gorelease (base v0.19.0) reports only additions
+(`Submodule.API`, `Device.APIs`, `ReadSubmoduleDiagnosis`); the changes
+are in behaviour and affect only models
+and files with an API other than 0. profinetctl builds its models with
+`ToModel` and so sends the file's APIs once it moves to this version; its
+device view reads index 0xF000 at API 0 and so lists the API 0 submodules
+only (LIMITATIONS.md).
+
+- A controller configured from a GSDML file with a submodule of an API
+  other than 0 now sends that API in the Connect request and the record
+  headers; with v0.19.0 it sent API 0.
+- A go-profinet device answers 0xF000 (RealIdentificationData for one API)
+  and the API-level diagnosis indices with the header's API only. For a
+  model of API 0 alone the answers are those of v0.19.0.
+- No independent peer with an API other than 0 is in the interop matrix;
+  tshark and scapy decode such frames (LIMITATIONS.md, APIs).
+
+---
+
+## v0.19.0
+
+**Date:** 2026-11-23
+**Previous release:** v0.18.0
+
+## Summary
+
+`gsdml.AnalyzeModels` reports, for every device access point of a
+document, whether `ToModel` converts it and, when not, why: the outcome of
+the DAP's own content and of each module it can use. `ToModel` is
+unchanged.
+
+## Changes
+
+### Added
+
+- **`gsdml.AnalyzeModels`**, **`ModelReport`**, **`ModuleReport`** and
+  **`Outcome`** (`converted`, `malformed`, `unsupported`,
+  `resource_exhausted`). A report's `Outcome`, `Err` and `Model` are
+  always `ToModel`'s, the model only for a DAP that converts; no partial
+  model is returned. `Blocked` flags a DAP with a module reference or
+  module that does not convert, without replacing its outcome. Each
+  reference has its own status (`ReferenceOutcome`: no such module, slot
+  attributes that do not parse) apart from that of the module it names
+  (`ModuleOutcome`, converted on its own), its `ConfiguredSlots`
+  (requested positions, the model's slots only for a converted DAP) and
+  `RecordOctets`, so a DAP refused for the aggregate
+  `MaxModelRecordOctets` limit shows every module as converted next to
+  the DAP's `resource_exhausted`. A nil document, or one without device
+  access points, is `ErrMalformed`. Reports have JSON tags; the errors
+  and the model are not marshalled.
+
+### Changed
+
+- `gsdml.ToModel` is split into the conversion of the DAP's own content
+  and that of its modules, which `AnalyzeModels` reuses. Its results and
+  errors are unchanged.
+- docs/FEATURE-STATUS.md: the status header and versions table name
+  v0.18.0; the interop evidence keeps the versions it was measured on.
+
+---
+
+## v0.18.0
+
+**Date:** 2026-11-22
+**Previous release:** v0.17.0
+
+## Summary
+
+`gsdml.Check` of a document runs the parameter record rules on every
+record of every device access point and module, so `Check`, `Validate`
+and `CheckBytes` report what `ParameterRecord.Check` and `PlanParameters`
+already found per record.
+
+## Changes
+
+### Added
+
+- **`gsdml.RuleParameterRecord`** (`parameter-record`): a record of the
+  document that `SubmoduleParameters`, and so `ToModel`, refuses: a
+  DefaultValue that does not encode, a field or Const outside the record,
+  a malformed attribute. An error; a field without a verified encoding is
+  the unvalidated `parameter-encoding` issue instead.
+
+### Changed
+
+- `gsdml.Check` (and `Validate`, `CheckBytes`) reports, for every record,
+  the issues of `ParameterRecord.Check` (`parameter-layout`,
+  `parameter-overlap`, `parameter-default`, `parameter-allowed-values`,
+  `parameter-encoding`) and the `transfer-sequence` rule of
+  `PlanParameters`, at the record's path in the document. **`Validate` now
+  fails** on their errors: Consts that share octets, a ValueItemTarget that
+  names no ValueItem, a DefaultValue that does not encode, TransferSequence
+  values that are not 1 to N. Before, such a file was valid and failed only
+  in `ToModel`, `SubmoduleParameters` or a plan. Loading a file
+  (`Parse`, `ToModel`) is unchanged. A record outside the user index range
+  stays a `record-index` warning only.
+
+---
+
+## v0.17.0
+
+**Date:** 2026-11-22
+**Previous release:** v0.16.0
+
+## Summary
+
+A parameterization plan: given a GSDML file, a model of the plugged
+modules and chosen values, `gsdml.PlanParameters` builds the parameter
+records to write, checked against the file's slot rules and ordered by
+TransferSequence, without writing anything.
+
+The rules from ISO 15745-4:2003/Amd 1:2006, Annex D are as the
+maintainer's review states them; the amendment is not in this repository.
+Siemens, "Creating a Device Description (GSD) file for PROFINET devices —
+Getting Started", 02/2024, A5E51228963-AC, states two of them as well:
+Consts must not overlap (§15.1), and a Ref's values are given by its
+ValueItemTarget and AllowedValues, or else only by its DataType (§15.2).
+
+## Changes
+
+### Added
+
+- **`gsdml.PlanParameters(doc, m, opts)`** returns a `ParameterPlan`:
+  `Writes` in write order and `Issues`.
+  - Checks the model against the file: the DAP, `UseableModules`,
+    `PhysicalSlots`, `AllowedInSlots`, and every plugged submodule.
+  - Writes the records `PlanOptions.Values` sets (fields by ID or name),
+    or with `Defaults` every record; a defaults-only record with a field
+    without a verified encoding is left out and reported.
+  - Refuses a written record with a `Check` error; reports warnings and
+    unvalidated issues for the caller to decide on.
+  - Orders a submodule's records by ascending TransferSequence, which
+    must be 1 to N (ISO 15745-4:2003/Amd 1:2006, Annex D, Table D.28), then those of 0 in file order; submodules in
+    slot and subslot order. `AllowSequenceErrors` writes a sequence with
+    gaps or repeats instead of refusing it.
+- **`gsdml.RecordWrite`** has the fields of `controller.Parameter`:
+  `controller.Parameter(w.Write)` converts a planned write.
+- Rules `transfer-sequence` and `parameter-plan`
+  (`RuleTransferSequence`, `RuleParameterPlan`).
+
+- **The plan writes only what the file authorizes:** the model must be of
+  the file's device (VendorID, DeviceID), values may set only fields that
+  are `Changeable` (Table D.31), and a field set twice, by its ID and its
+  name, is refused instead of one value winning by map order.
+
+### Changed
+
+- Without `AllowedValues`, a field's ValueItem gives its permitted
+  values: `Set` refuses another one with `ErrInvalidConfig` (Table D.31).
+  `Check` reports an `AllowedValues` that is not a subset of the
+  ValueItem's values, and a ValueItem value that is no value of the
+  field's DataType, as errors; a default outside the ValueItem's values as
+  a warning.
+- Each ValueItem value is checked with the field's own encoder, so its
+  DataType and width: 300 is no value of an Unsigned8, -1 none of an
+  unsigned field, 2 none of a one-bit field (a `Check` error).
+- **`ParameterField.ValueItem`** keeps the ValueItemTarget, and
+  **`ValueItemMissing`** says it names no ValueItem of the file. Such a
+  field's permitted values are not known: `Set` refuses every value with
+  `ErrMalformed`, `Check` reports an error and `PlanParameters` refuses
+  the record, where before the field took any value of its DataType.
+- Two Consts that share octets are an error of `Check` (D.4.7.3), no
+  longer a warning.
+- `ParameterRecord.Check` no longer warns about a field over a Const:
+  ISO 15745-4:2003/Amd 1:2006, Annex D, D.4.7.4 allows it and gives the
+  Ref precedence, as `ToModel` and `Encode` already write it. Two fields,
+  or two Consts, that share bits are still a warning.
+
+---
+
+## v0.16.0
+
+**Date:** 2026-11-22
+**Previous release:** v0.15.0
+
+## Summary
+
+The parameter records of v0.15.0 hardened before a parameterization plan
+and profinetctl build on them: a described field is plain data that
+encodes as it reads, also after a JSON round trip; records are checked as
+a whole (layout, overlaps, defaults against AllowedValues); `Encode`
+builds from the fields as they are; fields are found by ID or name and set
+from Go values.
+
+## Changes
+
+### Added
+
+- **`ParameterRecord.Check()`** reports what makes a record unfit to
+  build records from, as `[]gsdml.Issue` with the new rules
+  `parameter-layout`, `parameter-overlap`, `parameter-default`,
+  `parameter-allowed-values` and `parameter-encoding`
+  (`RuleParameter*`). Fields that share bits, with each other or with a
+  Const, are a warning: whether the GSDML specification allows them is
+  not known (LIMITATIONS.md).
+- **`ParameterRecord.Field(key)`** finds a field by ID, or by a name only
+  one field has; an ID or a name two fields have is `ErrInvalidConfig`.
+- **Typed setters** `SetUint`, `SetInt`, `SetFloat`, `SetBool`,
+  `SetString` and `SetBytes` write a Go value as `Set` writes its lexical
+  form, and refuse a field of another DataType with `ErrInvalidConfig`.
+
+### Fixed
+
+- `Set` and `Encode` of a `ParameterRecord` read back from JSON
+  dereferenced a nil pointer: a field kept the GSDML Ref it was described
+  from in an unexported field, which JSON drops. A field is now encoded
+  from its exported fields only.
+- `Set` accepted a value that matched an early value of an AllowedValues
+  whose later values were malformed. The whole list is parsed first.
+
+### Breaking
+
+Consumer assessment: v0.15.0, which added these types, was released the
+same day; no otfabric consumer uses them yet (profinetctl and
+profinet-interop do not call `SubmoduleParameters`). gorelease reports no
+incompatible API change; the changes are in behaviour:
+
+- `Set` writes a field where its exported `ByteOffset`, `BitOffset`,
+  `BitLength`, `Length` and `DataType` say, rather than where the file's
+  Ref said; a field whose Length or bits do not agree with its DataType
+  is refused with `ErrInvalidConfig`. `Encodable` is reported only.
+- An AllowedValues is read in the form of the schemas' pattern only: a
+  hexadecimal, fractional or `+`-signed value, or a separator other than
+  one space, is `ErrMalformed`; an exponent beyond ±400 or more than 4096
+  values is `ErrUnsupported`.
+- A float is compared with AllowedValues at the precision of its
+  DataType: a Float32 value that rounds onto a bound (1.50000001 onto 1.5)
+  is accepted; a mantissa of more than 128 digits is `ErrUnsupported`.
+- `Encode` builds the record from `Consts` and `Fields` as they are, not
+  from `Default`, which is now a snapshot that `Check` compares; a field
+  without a verified encoding is `ErrUnsupported` whether or not the
+  snapshot is nil. It refuses values for two fields that share bits, a
+  Const outside the record and a field Default that does not encode
+  (`ErrInvalidConfig`).
+
+---
+
+## v0.15.0
+
+**Date:** 2026-11-22
+**Previous release:** v0.14.1
+
+## Summary
+
+GSDML parameter records described field by field, and built from chosen
+values: the first part of the GSDML-aware parameterization. Nothing writes
+records on its own; a controller still writes the records of
+`DeviceConfig.Parameters`.
+
+## Changes
+
+### Added
+
+- **`gsdml.SubmoduleParameters(doc, dapID, moduleIdent, submoduleIdent)`**
+  describes the parameter records of a submodule, the ones `ToModel`
+  converts, as `[]gsdml.ParameterRecord`.
+  - Per record: index, name, length, TransferSequence, Consts, and the
+    default octets `ToModel` builds (nil when a field has no verified
+    encoding).
+  - Per field (`ParameterField`): name, DataType, byte offset, bit offset
+    and bit length, size, DefaultValue and AllowedValues as written,
+    Changeable and Visible, the texts of its ValueItem, and whether it can
+    be encoded. Absent BitOffset, BitLength, Changeable and Visible take
+    the defaults of PI's schemas V1.0 to V2.46: 0, 1, true, true.
+- **`ParameterRecord.Set(rec, field, value)`** writes one field into a
+  record, and **`Encode(values)`** builds a record from its default.
+  - The encoder is the one `ToModel` uses for defaults; the other octets
+    and bits are kept.
+  - A value that does not fit, or is outside AllowedValues, fails with
+    `ErrInvalidConfig` and leaves the record unchanged.
+  - A record with a field that has no verified encoding is refused with
+    `ErrUnsupported` rather than built without it.
+
+### Changed
+
+- The errors of a Ref default that does not parse name the value rather
+  than the default where the value is not one, and are clipped to 256
+  characters like the package's other messages. The error identities are
+  unchanged.
+
+---
+
+## v0.14.1
+
+**Date:** 2026-11-22
+**Previous release:** v0.14.0
+
+## Summary
+
+`gsdml.FromModel` writes files the schemas accept for parameter records
+without a default value.
+
+## Changes
+
+### Fixed
+
+- **`gsdml.FromModel`**: a parameter record without a default value is
+  now written with a `Const` of zeros. Before, its
+  `ParameterRecordDataItem` had no `Const`.
+  - From V2.31 the schemas require a `Const` or a `Ref` there. The file
+    `FromModel` writes by default names V2.35, so it was not valid
+    against its own schema: `gsdml.CheckBytes`, profinetctl's
+    `gsdml validate` and xmllint reported it.
+  - The value is unchanged. `model.Record` defines a missing default as
+    zeros, and `ToModel` reads a record without a `Const` as zeros too.
+- **`gsdml.FromModel`**: a parameter record of no octets is refused with
+  `ErrUnsupported` when generating for V2.31 or later. Those versions
+  have no valid form for it, because a `Const` holds at least one octet
+  of the record. Earlier versions still write it without a `Const`.
+
+---
+
+## v0.14.0
+
+**Date:** 2026-11-22
+**Previous release:** v0.13.0
+
+## Summary
+
+A complete Go model of every GSDML schema version from V1.0 to V2.46,
+generated from the maintainers' licensed copy of the GSDML schemas:
+typed structs, reflection-free decoders and encoders, and a validator
+that checks a file against the schema of its own version with no schema
+at run time (`gsdml/typed`, `gsdml/versions/v100` to `v246`).
+`gsdml.CheckBytes` and `ValidateBytes` use it. The validator agrees with
+libxml2's xmllint on every file and mutant of the differential test, with
+no allowlist; it is not PI's checker. Also: DataType legality for all 18
+versions, and a registry of the schema files. API: additive. `Check` and
+`Validate` on a `*Document` fail on nothing new.
+
+### Added
+
+- **The GSDML schema model** (docs/research/GSDML-CODEGEN.md,
+  docs/CODEGEN.md#the-generated-schema-model).
+  - `gsdml/typed`: 828 structs for the complex types of the 18 schema
+    versions, deduplicated across versions (a type that changes gets a
+    new struct named after the first version of the variant,
+    `ModuleItemT_V231`), with typed fields and `…OrDefault` accessors for
+    schema defaults; `DetectVersion`, `Versions`, `Validate`,
+    `ValidateVersion`, `Parse`, `ParseVersion`, `Decode`, `DecodeVersion`,
+    `Document[T]` (`Marshal`, `Encode`, `Validate`), `ParseNode` and
+    `Node`; `*SchemaError` (issues with line and path; matches
+    `ErrMalformed`) and `ErrUnknownVersion`.
+  - `gsdml/versions/v100` … `v246`: each version's names as aliases of
+    the shared structs, its enumeration constants, `Parse`, `Decode`,
+    `Validate`.
+  - Validation: content models as deterministic automata, every facet of
+    every simple type in its value space, defaults and fixed values,
+    substitution groups, wildcards (strict, lax, skip), and the schemas'
+    key, keyref and unique constraints in their scopes.
+  - Generated by `internal/cmd/gsdmlc` (`make gsdml-generate`) from the
+    private schema repository; the generated files are committed, so
+    building and testing need no schemas. `docs/GSDML-TYPED.md`, also
+    generated, lists inventory, deduplication and evolution per version.
+  - A program links only what it calls: importing `gsdml` without
+    `CheckBytes` adds 34 KB; validation of all versions about 1 MB; one
+    version's decoders (a `versions/vNNN` package) about 1 MB more.
+- **`gsdml.CheckBytes` and `gsdml.ValidateBytes`** validate a file's
+  octets against the schema of the version it names, instead of the
+  catalog's version-independent structure and reference rules, and apply
+  the semantic rules of `Check`. Their schema issues have the new rule
+  `RuleSchema` and a line (`Issue.Line`, new). They accept the older
+  documents `Validate` rejects for requirements their version does not
+  have, IDs unique only in their scope, a `ChannelDiagList` choice, and
+  empty required attributes (the known findings of the differential
+  test); they reject what the schema rejects that the catalog does not
+  check. A file that names no version, or V2.5x, is checked against the
+  catalog, with an unvalidated `schema` issue.
+- **`examples/gsdmltyped`**: validation against the file's version, the
+  typed structs, a change the schema forbids.
+- **Tests:** the differential test of `gsdml/typed` against xmllint
+  (fixtures against all versions, 29 hand-written mutants, 24 seeded
+  mutants per input, re-encodings); `ValidateBytes` must agree with
+  xmllint on every file of the `gsdml` differential; samples of every
+  struct; golden encodings; three fuzz targets (`FuzzParseNode`,
+  `FuzzValidate`, `FuzzDecode`); `make gsdml-schemas-check` also checks
+  that the committed generated files equal what the schemas generate.
+
+- **Legality for every version up to V2.46.** `gsdml.DataTypeLegality`
+  now has exact sets for V1.0, V2.0, V2.1, V2.2, V2.25, V2.3, V2.31 to
+  V2.35, V2.4 and V2.41 to V2.46 (it had V1.0 to V2.2 and V2.35). The
+  sets come from the schemas as TIA Portal V21 installs them; the five
+  earlier versions' enumerations are unchanged.
+  - A V2.25 to V2.46 document no longer gets the unvalidated
+    `datatype-context` issue "schema version … was not audited"; a value
+    its version forbids in an IO DataItem or parameter Ref is now a
+    warning. Versions after V2.46 stay unverified.
+- **Four V2.46 DataTypes:** `DataTypeUnsigned16PlusUnsigned8`,
+  `DataTypeInteger16PlusUnsigned8`, `DataTypeUnsigned32PlusUnsigned8` and
+  `DataTypeInteger32PlusUnsigned8`, legal in IO data only. They have no
+  size (`DataItemSize` returns `ErrUnsupported`): no source the package has
+  defines their layout.
+- **Schema registry.** `gengsdml -registry DIR` lists every GSDML version
+  of a schema directory with its files, sizes, SHA-256, namespaces,
+  revision dates and imports, ordered by GSDML number (2.35 before 2.4).
+  The result for the reference schemas is
+  `gsdml/schema/xsd-registry.json`. `gengsdml -audit` takes a directory.
+- **Reference schemas.** `make gsdml-schemas` fetches the private
+  otfabric/profinet-gsdml-schema at a pinned commit, `make
+  gsdml-schemas-verify` checks it (checksums, well-formedness, every
+  DeviceProfile compiles under `xmllint --nonet`). Both need access to the
+  private repository and are not part of `make check`.
+- **Differential test.** `make gsdml-differential` validates every
+  fixture, and a local corpus (`GSDML_CORPUS`), with xmllint and with
+  `Validate`, and fails on a difference that
+  `gsdml/testdata/xsd-differential.json` does not explain by a known
+  finding. `make gsdml-schemas-check` runs it with the schema
+  verification and the check of the committed registry and audit; the
+  GSDML schemas workflow runs that on pull requests and weekly, with
+  `OTFABRIC_READ_TOKEN` (it skips with a notice where there are no
+  secrets).
+
+### Fixed
+
+- **IDs and ID references are `xsd:token`,** as in every GSDML schema
+  version: `Validate` accepts `"DAP 1"`, `"DIM IO"` and other IDs with
+  spaces, and compares IDs, references and text IDs after collapsing
+  white space (`"A  B"` and `"A B"` are the same ID, a duplicate if both
+  are declared). `SoftwareRelease` takes the same rule (`"V 11.7.0"`).
+  `ToModel` and `Document.Text` resolve references the same way. Of 125
+  public vendor files the schema accepts, `Validate` used to reject 118
+  and rejects 114: the rest are known findings, listed in
+  docs/research/GSDML-SCHEMA-PROPOSAL.md.
+- **`ToModel` takes an absent `InterfaceSubmoduleItem/@SubslotNumber` as
+  32768,** the default of every schema version from V2.1 (V2.0 fixes it
+  at 32768). It refused such a document with `ErrMalformed`. An empty
+  attribute is still refused.
+
+### Breaking
+
+- `gsdml.CatalogSHA256` changes with the catalog (as in v0.13.0, a
+  consumer that compares it with a stored value sees a new one). The
+  only API change gorelease reports as incompatible; consumers that do
+  not store the hash are not affected. No otfabric consumer compares it
+  (profinetctl and profinet-interop build against the gsdml package
+  without it).
+
+### Corrected documentation
+
+- LIMITATIONS.md states that `gsdml.Check`'s reference rule misses IDs in
+  elements the catalog does not model (one schema-valid V2.45 vendor file
+  has 255 references it reports as unresolved); `CheckBytes` uses the
+  schema's keyrefs instead. `Check` itself is unchanged.
+- LIMITATIONS.md and docs/PI-MEMBERSHIP.md no longer say the catalog has
+  "0 differences against v2.35": `gengsdml -xsd` reports 56 schema
+  defaults it does not record. They now also state which schema-valid
+  files `Validate` still rejects, and why
+  (docs/research/GSDML-SCHEMA-PROPOSAL.md).
+
+---
+
+## v0.13.0
+
+**Date:** 2026-11-22
+**Previous release:** v0.12.0
+
+## Summary
+
+Binary codecs of the data types with an embedded status, and GSDML DataType
+legality by schema version and context, taken from an audit of five schema
+versions. API: additive. `Check` reports more, but `Validate` fails on
+nothing new.
+
+### Added
+
+- pnio: `ValueStatus` (B, S, U, G) and the binary codecs of Unsigned8_S,
+  Unsigned16_S, Integer16_S and OctetString_S (`EncodeUnsigned8S`,
+  `DecodeUnsigned8S`, `EncodeUnsigned16S`, `DecodeUnsigned16S`,
+  `EncodeInteger16S`, `DecodeInteger16S`, `EncodeOctetStringS`,
+  `DecodeOctetStringS`), from IEC 61158-5-10:2023 5.3.1.6.8–5.3.1.6.10 and
+  5.3.2.2. A value out of range or a status above 3 is refused with
+  `ErrInvalidConfig`, not masked; an OctetString_S that is no multiple of
+  three octets is `ErrMalformed`, one of more than 65535 octets
+  `ErrResourceExhausted`. `gsdml.ToModel` still refuses these types as Ref
+  defaults: how GSDML writes their value and status is not established.
+- **Legality.** `gsdml.DataTypeLegality(version, context, DataType)` answers
+  allowed, forbidden or unverified, together with `DataTypeContext` (`io`,
+  `parameter`, `unitDiag`, `extChannel`, `processAlarm`), `Legality` and
+  `DataTypeLegalityVersions`.
+  - Only V1.0, V2.0, V2.1, V2.2 and V2.35 are decided, each by its exact
+    set. Every other version is unverified, and nothing is inferred
+    between versions.
+  - The sets come from third-party copies of the schemas
+    (docs/research/GSDML-XSD-AUDIT.md).
+- **New Check rule `datatype-context`.**
+  - An IO DataItem or parameter Ref whose DataType the audited schema of
+    the document's version forbids there is a warning.
+  - A document of an unaudited version, or with no version, gets one
+    unvalidated issue, so most current documents (V2.4x) now report one
+    more unvalidated issue.
+- **New DataType constants.** `DataTypeUnicodeString8`, `DataType61131STRING`
+  and `DataType61131WSTRING` (V2.35).
+  - `Validate` now accepts them; it used to refuse them as unknown values.
+  - They have no size, so `ToModel` refuses a submodule or record that uses
+    one with `ErrUnsupported`.
+- **Schema audit tooling.** `gengsdml -audit` and
+  `scripts/gsdml-xsd-audit.sh` audit locally supplied schemas, following
+  includes, and write a reproducible JSON report (docs/CODEGEN.md).
+
+### Breaking
+
+Consumer assessment: no direct consumer (profinetctl, profinet-interop's
+`own/go-profinet`) reads `CatalogSHA256` or `DataTypes`. profinetctl's
+`gsdml check` counts unvalidated issues, so its counts grow by one for a
+document of an unaudited version. Its test suite passes against this
+release.
+
+- `gsdml.CatalogSHA256` has a new value, and `gsdml.DataTypes` has three
+  more entries, because the catalog changed (gorelease reports the value
+  change as incompatible).
+- `gsdml.Check` reports a new `datatype-context` issue: a warning for a
+  forbidden DataType and one unvalidated issue for a document of an
+  unaudited version. `Validate` fails on nothing new.
+
+---
+
+## v0.12.0
+
+**Date:** 2026-11-21
+**Previous release:** v0.11.0
+
+GSDML input hardening (work packages A1 to A7 of the interoperability
+and compliance plan) and a system-redundancy ordering fix. `gsdml.ToModel` no longer turns a malformed, empty or
+unsupported value into a default without an error. API: additive only
+(`UnmarshalXML` on generated GSDML types); several conversions that used
+to succeed now fail, listed under Breaking.
+
+### Breaking
+
+Every item is a behaviour change of `gsdml`. Consumer assessment for all
+of them: profinet-interop ships no GSDML file and sets no DefaultValue;
+`gsdml.Generate` (profinetctl's `gsdml generate`) writes no Ref, no DOCTYPE
+and no empty attribute; profinetctl's `--gsdml` loading and `gsdml
+inspect` report the new errors (its invalid-GSDML error) where they used
+to go on with a model missing the value; `Validate` already reported
+every lexically malformed value except where noted.
+
+- Integer and bit Ref DefaultValues are decimal, with an optional sign,
+  or 0x hexadecimal (A1). Go's literal syntax was used, so `"010"` was
+  octal 8 and `"0b101"`, `"0o7"` and `"1_0"` were accepted. Now `"010"`
+  is ten, as in xsd:integer, and the other forms fail with
+  `ErrMalformed`. Decimal values without leading zeros and 0x values give
+  the same records as before. `Validate` does not check DefaultValue
+  (type string).
+- `LLDP_NoD_Supported` and `DCP_HelloSupported` that are present but not
+  true, false, 1 or 0 fail with `ErrMalformed` (A3); they became false.
+- An optional attribute of a type other than string that a document
+  gives as `""` is no longer taken for an absent one (A4). `Validate`
+  reports it when its type does not admit the empty string (`attribute
+  BitLength: empty, not a Unsigned8`; newly reported), and `ToModel`
+  gives a `BitLength=""` or `BitOffset=""` no default and refuses an
+  empty Boolean capability. Documents built in Go are unaffected: an
+  empty field there is absent.
+- `ObjectUUID_LocalIndex`, `MinDeviceInterval`, `NumberOfAR`,
+  `ReductionRatio`, `FixedInSlots`, `UsedInSlots`, `AllowedInSlots` and
+  `FixedInSubslots` that are present but no number or ValueList, or
+  empty, fail with `ErrMalformed`; a list of more than 64 reduction ratios
+  or fixed subslots fails with `ErrResourceExhausted`, which `Validate`
+  does not report (A5). Absent attributes keep their defaults;
+  `NumberOfAR="0"` keeps one AR; more than one allowed slot still leaves a
+  module unplugged.
+- `Parse` refuses a document type declaration with an internal subset
+  (`<!DOCTYPE x [ … ]>`) with `ErrUnsupported` (A7): XML 1.0 section 5.1
+  has even a non-validating processor apply the attribute defaults and
+  entities it declares, and encoding/xml ignores them, so such a document
+  read differently here. A declaration without one is still ignored, and
+  no DTD is fetched. `Validate` cannot report this (the document does not
+  parse).
+- A VisibleString, UTF8String or OctetString Ref DefaultValue longer than
+  its Length fails with `ErrMalformed` (A2); it was cut to Length. A
+  shorter one now zeroes the rest of its field, also over octets a Const
+  wrote there, which it used to leave; and a string default keeps its
+  leading and trailing white space, which was trimmed. A UTF-8 value
+  counts its encoded octets. `Validate` does not check DefaultValue.
+- A Boolean Ref DefaultValue is true, false, 1 or 0 and writes 0x00 or
+  0x01 (A6). It was read as an Unsigned8: `"true"` failed, and now
+  converts; `"2"` wrote 0x02, and now fails with `ErrMalformed`. A Ref of a DataType whose
+  DefaultValue encoding is not verified fails with `ErrUnsupported`: the
+  `_S` types, the composite, date and time types, the PROFIdrive types
+  (`N2`, `V2`, …) and F_MessageTrailer4Byte/5Byte. They were written as an
+  unsigned number. No GSDML file of profinet-interop or profinetctl has
+  such a Ref.
+
+### Added
+
+- gsdml: the generated types of the 29 elements with optional typed
+  attributes implement `xml.Unmarshaler`, recording which of those
+  attributes a document gave as `""` (docs/CODEGEN.md).
+
+### Fixed
+
+- gsdml: a leading-zero integer DefaultValue (`"010"`) wrote the octal
+  value into the parameter record the controller writes to the device at
+  start-up, without an error.
+- gsdml: an over-long string or octet Ref default was cut short without
+  an error, so the device started with a value other than the one the
+  document gives; a short one left a Const's octets after it.
+- gsdml: an `Integer16_S` Ref default could not be negative and ignored
+  the type's status bits, and a `TimeStamp` or `Float64+Status8` default
+  was written as a 64-bit number with the remaining octets zero; such a
+  record now fails rather than reaching the device wrong.
+- gsdml: `ToModel` discarded the parse errors of the optional numbers and
+  value lists above, so a `MinDeviceInterval="32ms"` gave a model with a
+  MinDeviceInterval of 0, and a `device` run from it applied no lower
+  bound to the IOCR cycle.
+- gsdml: an attribute given as `""` took the default of an absent one
+  (Ref `BitLength=""` became 1, an empty Boolean capability false) and
+  passed `Validate`, which skipped every empty attribute.
+- gsdml: `ToModel` turned an invalid `LLDP_NoD_Supported` or
+  `DCP_HelloSupported` (`"yes"`, `"TRUE"`) into false, so a caller that
+  skipped `Validate` got a model without LLDP or DCP Hello.
+- device: a closing IOCARSR left the AR table (`ARs`) before its AR set
+  (`SystemRedundancy`), in two separate steps, so a caller could see the
+  AR gone from `ARs` and still in its set. Both now change in one step
+  under the device lock (`TestSRSetLeavesWithAR`).
+- Tests: the GSDML allocation budgets take the fewest octets of five runs
+  (under `-race`, `sync.Pool` drops items at random); `TestSRPrimaryLeaves`
+  waits for the no-primary time to grow (a coarse monotonic clock on
+  Windows read 0); `TestCaptureReplayAlarms` reads the AR table once per
+  round (an index panic when the AR left between two reads).
+
+---
+
+## v0.11.0
+
+**Date:** 2026-11-21
+**Previous release:** v0.10.0
+
+Fixes for three reports by @mprotogerakis. API: four fields added to
+`device.ARInfo`; the device's ModuleDiffBlock changes behaviour.
+
+### Breaking
+
+- `gsdml.CatalogSHA256` has a new value, because the catalog now records
+  the Ref BitOffset and BitLength defaults. gorelease reports a changed
+  constant as incompatible. Consumer assessment: no dependant
+  (profinetctl, profinet-interop's own/go-profinet adapter) refers to the
+  constant; code that compares it with a stored value must store the new
+  one.
+- Behaviour: an IO controller connecting to `device` gets no
+  ModuleDiffBlock for a matching configuration, where it got every
+  submodule as ApplicationReadyPending (see Changed). Consumer assessment:
+  go-profinet's own controller treats both alike (`ModuleDiff()` is now
+  nil for a matching device, as against p-net); profinetctl's mismatch
+  warning ignores ARInfo and is unchanged, and the `module_diff` of its
+  `ar` output no longer lists those submodules of a go-profinet device;
+  pnio-rs and profinet-py as controllers against the device pass in the
+  interop suite.
+
+### Changed
+
+- device: the ModuleDiffBlock of the Connect response and of the ModuleDiff
+  record (0xE002) no longer lists every matching submodule as
+  ApplicationReadyPending. A matching submodule the AR owns is Own and is
+  listed only when it has a diagnosis, with the Fault, MaintenanceRequired
+  or MaintenanceDemanded bit of its SubmoduleState, as p-net reports it
+  (`pf_cmdev_generate_module_diff`); a matching configuration has no
+  ModuleDiffBlock. A soft-PLC IO controller skipped every parameter write
+  between Connect and PrmEnd on the ApplicationReadyPending submodules, so
+  the parameters of its project never reached `Handler.WriteRecord`
+  ([#72](https://github.com/otfabric/go-profinet/issues/72)). Wrong,
+  missing and locked submodules are reported as before.
+
+### Added
+
+- device: `ARInfo.SendClockFactor`, `ReductionRatio`, `WatchdogFactor` and
+  `DataHoldFactor`, from the output IOCR of the Connect (zero for an
+  IOSAR), so an application can say how long a gap the controller asked
+  the device to accept when an AR ends with "consumer data hold timer
+  expired" ([#73](https://github.com/otfabric/go-profinet/issues/73)).
+  `CycleNanos` is documented as the input IOCR's cycle.
+- gsdml: optional attributes can carry a default in the catalog
+  (`name:type=value`); the generated reference (SCHEMA.md) shows it and
+  `gengsdml -xsd DIR` compares it with the XSDs' `default`.
+
+### Fixed
+
+- gsdml: a `DataType="BitArea"` Ref without `BitLength` made `ToModel`
+  fail for every submodule with such a record ("malformed: bit Ref at
+  5.0"), so no module of the file could be used. An absent BitLength is
+  now 1 and an absent BitOffset 0, the defaults of ISO 15745-4:2003/Amd
+  1:2006, Annex D, Table D.31 (not yet compared with the V2.3x/V2.4x PI
+  XSDs). A BitLength that is present but no Unsigned8, or 0, is refused
+  with `ErrMalformed` and named in the error; before, its parse error was
+  discarded ([#74](https://github.com/otfabric/go-profinet/issues/74)).
+
+---
+
+## v0.10.0
+
+**Date:** 2026-11-15
+**Previous release:** v0.9.1
+
+The DCP responder answers every requester again. No change to the API.
+
+### Changed
+
+- dcp: the responder no longer ignores the Get and Set requests of other
+  requesters for 3 s after a Get or Set (v0.9.0). A tool that sends its
+  Get and Set from different source addresses, or a Set right after
+  another tool's Get, timed out; pnio-dcp, which uses a new source address
+  per request in profinet-interop, failed `dcp.set-name`. Get is now
+  always answered. Sets are serialized only within an explicit Set
+  transaction: after a Set with Control/Start Transaction, the Sets of
+  other requesters are answered with BlockError 4 (resource error) for
+  every block and change nothing, until the holder's End Transaction or
+  3 s after its last Set. `Stats().Ignored` no longer counts such
+  requests; refused blocks count in `Refused` and are reported as
+  `AuditRefused` with `BlockErrorResource`. The per-source rate limits
+  (`Policy.SetLimit`, `Policy.IdentifyLimit`) apply as before, also to
+  refused Sets.
+
+---
+
+## v0.9.1
+
+**Date:** 2026-11-15
+**Previous release:** v0.9.0
+
+Fixed bounds on the work and memory a file or the network can ask for,
+lifecycle fixes in the controller, device, MRP, netstack and store, and
+contract tests for every long-lived type. No change to the API. The first
+three items change what a caller can observe.
+
+- dcp: an Identify without `IdentifyOptions.Max` collects at most 4096
+  stations; when one more answers it returns the 4096 at once with an
+  error matching `profinet.ErrResourceExhausted`. A `Max` replaces the
+  bound.
+- netstack: the ARP table holds at most 1024 addresses; when it is full, a
+  new address is learned only from traffic for the stack itself, in place
+  of the entry used longest ago. A stack that stops with its Mux closes its
+  sockets: `ReadFrom` returns `net.ErrClosed`, and `WriteTo` on a closed
+  socket returns an error matching `net.ErrClosed` and
+  `profinet.ErrClosed`. A resolution removes its waiter however it ends.
+- gsdml: `Parse` refuses a document of more than 1 048 576 elements
+  (`ErrResourceExhausted`). `Check` lists at most 16 384 issues per
+  severity and one that counts the rest (rule `limit`); slot lists are
+  compared as sets of slot numbers, with one warning per list for values
+  above 65535 and the warnings in the order allowed, used, fixed; a
+  ReductionRatio list gets at most eight warnings and a count. `ToModel`
+  counts `MaxModelRecordOctets` also per plugged slot, refuses a module or
+  device access point with more than 1440 submodules and a Const
+  ByteOffset or Ref BitOffset that is no number, compares offsets in 64
+  bits and looks its texts up in a table.
+- model: `Validate` refuses more than 1440 plugged submodules and more
+  than 16 MiB of parameter records in them before its work per submodule
+  (`ErrInvalidConfig`), which bounds `device.New` and
+  `Controller.AddDevice` for any model; `Each` sorts positions instead of
+  copies.
+- gsdml/gsdx: `Open` decodes at most 65 536 XML elements into the package
+  model and lists at most 16 384 issues plus a count; a certificate part
+  is parsed once and listed once per signature.
+- pnio: `DecodePDRealData` and `DecodePDRealDataRecord` take
+  MultipleBlockHeaders nested up to four deep and refuse deeper ones with
+  `ErrMalformed`; `DecodePDRealData` allocates in proportion to the record.
+- snmp: a request reads the LLDP neighbors once, whatever its kind and
+  number of variable bindings; all bindings of a response come from that
+  reading.
+- controller: an AR becomes the device's current one when its alarm
+  endpoints, provider, consumer and tasks exist; until then `Stats`, `AR`
+  and `ARUUID` report no AR.
+- device: an abort that reaches an AR while its Connect runs ends the AR
+  with the Connect, which is refused (CMRPC state conflict); the AR keeps
+  no entry, FrameID, endpoint or submodule.
+- store: `OpenDir` removes only the temporary files of its own directory
+  (a valid key, `.tmp`, digits), whatever the keys and the path contain;
+  `Delete` removes the previous version first; `OnRecover` runs with no
+  lock held and may use the `Dir`.
+- mrp: the manager counts a missed test per test interval; the rounds it
+  sends at once for MRP_LinkUp frames do not count. After `Close` no timer
+  changes a port state, flushes or calls `OnChange`, and `Close` waits for
+  a timer callback in progress. The fields a manager swaps with its ports
+  are read under the lock. A negative `TestInterval` is refused
+  (`ErrInvalidConfig`).
+- l2/bpf: the walk of a read buffer uses the header layout and
+  `BPF_ALIGNMENT` of the OS it is built for and compares the lengths
+  unsigned (FreeBSD, NetBSD, DragonFly: compiled, not run); macOS
+  unchanged.
+- Documentation: every callback states its goroutine, what it may call,
+  that it must not call `Close` and that a run-time failure in it is not
+  recovered; every `Close` states that it is safe to call more than once
+  and from multiple goroutines; corrected statements on `lldp.TLV.Value`,
+  the SNMP length encoder, the BSD and Npcap backends; SECURITY.md lists
+  the fixed bounds.
+- Tests: the lifecycle contract matrix (L1 to L16) per type in
+  docs/TESTING.md with tests for concurrent `Close`, callbacks that use
+  their type and construction failures; five more fuzz targets (39); the
+  packages that start goroutines fail when their tests leave one behind
+  (`internal/leakcheck`).
+
+---
+
+## v0.9.0
+
+**Date:** 2026-11-14
+**Previous release:** v0.8.1
+
+Tighter limits and lifecycle handling for peers and files. One addition to
+the API: `rpc.Client.Foreign`, `gsdml.MaxModelRecordOctets`.
+
+- rpc: the server refuses a newer call on an activity whose call still
+  runs (`Busy`), so waiting handlers stay bounded by the activities. The
+  client takes the packets of a call only from the host it called and
+  counts the others (`Foreign`).
+- device: a Connect for an ARUUID whose Connect still runs is refused; a
+  Connect that ends after `Close` began fails instead of adding its AR; the
+  CM activity timer and submodule handovers no longer start work after
+  `Close`. Each AR uses its own RPC activity for ApplicationReady.
+- device: a DCP ResetToFactory refuses Connects while it runs, so no AR
+  outlives it, and reports a refused IP reset instead of success.
+- device: MRP role changes are serialized; one MRP entity runs, and none
+  after `Close`.
+- device: a permanent DCP Set of the IP suite or a DHCP option that the
+  application refuses leaves the stored value as it was.
+- dcp: the responder ignores the Get and Set requests of other requesters
+  for 3 s after a Get or Set (counted in `Ignored`), as documented.
+- mrp: TopologyChanges with an interval share one pending FDB flush,
+  stopped by `Close`.
+- controller: the handover of a submodule after a Released alarm runs once
+  at a time per submodule and ends with the AR.
+- snmp: long-form lengths of four octets are checked unsigned (32-bit
+  platforms).
+- l2/afpacket: a received frame leaves room for the VLAN tag the kernel
+  stripped.
+- gsdml: slot warnings are bounded per module reference and quote at most
+  64 octets; `ToModel` converts a module once and bounds the octets of all
+  parameter records (`MaxModelRecordOctets`, 16 MiB).
+- gsdml/gsdx: a signature part is read once, a part's digest is computed
+  once per method, and core property text is built in linear time.
+
+---
+
+## v0.8.1
+
+**Date:** 2026-11-12
+**Previous release:** v0.8.0
+
+The interop suite moves to profinet-interop v0.8.0 (contract 1.3, a
+compatible addition). No code change.
+
+- `INTEROP_REF` is v0.8.0 in the Makefile and the Interop and Kernel MRP
+  workflows.
+- The matrix in INTEROPERABILITY.md and docs/FEATURE-STATUS.md is that of
+  the v0.8.0 run (2026-11-12, Interop and Kernel MRP workflows): 39 test
+  runs, 248 pass, 0 fail, 6 n/a, 14 attributed peer deviations, the same
+  per-peer counts as the v0.6.0 run it replaces. profinet-interop's
+  MATRIX.md is regenerated from it.
+
+---
+
+## v0.8.0
+
+**Date:** 2026-11-08
+**Previous release:** v0.7.0
+
+go-profinet is now tested against recorded traffic of real equipment
+([testdata/captures](testdata/captures/README.md)): above all the frames a
+SIMATIC S7-1500 CPU 1515-2 PN (firmware V2.9.4) sent as IO-Controller,
+recorded by pnio-rs, which the device tests send to go-profinet's device
+unchanged; and DCP, LLDP and Connect frames of older Siemens and GE
+equipment. Every recorded frame decodes as Wireshark decodes it and
+re-encodes to its bytes; the device answers the CPU's start-up (Connect,
+MultipleWrite, PrmEnd, ApplicationReady), cyclic, alarm and DCP requests
+as the recorded IO-Device (p-net, software) did, apart from classified
+differences. The recordings showed four defects, fixed here. This is
+recorded evidence, not a test against a live PLC and not a conformance
+claim.
+
+### Fixed
+
+- `device`: the AlarmSpecifier sequence number is counted per priority, not
+  per AR. The recorded device numbered its high and low priority alarms
+  separately (the first diagnosis alarm after a process alarm has
+  sequence 0) and the CPU acknowledged them so; go-profinet gave it 1.
+- `device`, `controller`: an ERR-RTA of the peer is answered with an
+  ERR-RTA "AR alarm.ind(err)" (`CF 81 FD 0B`), as the CPU answers a
+  device's ERR-RTA. Both ended the AR silently before.
+- `dcp.ParseIdentity`: trailing NUL padding of NameOfStation and
+  TypeOfStation is dropped. A recorded S7-300 answers its name in a
+  108-octet field padded with NULs, which made the name unusable for
+  matching and display.
+- `lldp`: the IPv4 Management Address TLV's interface number and OID were
+  dropped on decode and always sent as 1 and none; they are now
+  `Frame.ManagementIfIndex` and `Frame.ManagementOID` (an interface number
+  0 is sent as 0). A management address that is not IPv4 (an Extreme
+  switch's MAC) is kept in `Other` instead of dropped. A second Chassis ID,
+  Port ID or TTL TLV makes `Decode` fail with `ErrMalformed` (IEEE 802.1AB:
+  exactly one each; a recorded LLDPDU repeats its TTL TLV). The device's
+  LLDP is unchanged (ifIndex 1, no OID).
+
+### Added
+
+- `lldp.Frame.ManagementIfIndex`, `lldp.Frame.ManagementOID`.
+- testdata/captures: 37 frames from pnio-rs (MIT OR Apache-2.0), the
+  Wireshark wiki's PN-DCP sample and ten EmreEkin/ICS-Pcaps PROFINET and
+  LLDP recordings (974 frames), byte-identical under clean names, with
+  `manifest.json` (source, original name, device, direction, evidence class
+  A–D, SHA256), `SHA256SUMS` and `coverage.json`; `internal/capture` reads them.
+- Tests: decoding, byte-exact re-encoding and encoders against every
+  recorded frame (`dcp`, `lldp`, `pnio`, `rt`, `alarm`); the device against
+  the CPU's start-up, cyclic, alarm, ERR-RTA and DCP frames
+  (`device/capture_test.go`), every recorded DCP Identify request and the
+  Connect of a 2009 Siemens controller; the record client against a GE
+  device's and p-net's recorded answers; every LLDP, DCP, PNIO-CM, RT and
+  RTA frame of every file decoded and re-encoded; every truncation and
+  forced length field of every frame; 180 fuzz seeds from the recordings.
+
+### Changed
+
+- The first low priority alarm of an AR has sequence number 0 even after
+  high priority alarms (see Fixed). An application that matched
+  acknowledgements by its own count across priorities must count per
+  priority.
+- `lldp.Decode` refuses an LLDPDU with a second Chassis ID, Port ID or TTL
+  TLV; the agent's neighbor table ignores such a frame.
+
+### Known differences (recorded, classified, not changed)
+
+The device sends a ModuleDiffBlock marking every submodule
+ApplicationReadyPending where p-net sends none; it grants
+MaxAlarmDataLength 256 where p-net answers 200; it reports a channel
+diagnosis as USI 0x8000 where p-net uses 0x8002; it refuses an invalid
+NameOfStation an S7-300 accepted; it answers I&M0FilterData without the
+optional module block a GE device sends. The encoder puts the AlarmCRBlockReq
+before the expected submodules, where both Siemens controllers put it last,
+and `rt.ComputeLayout` puts the IOCS after all data, where the CPU puts
+them after each submodule. None of these is known to matter to a CPU: the
+recordings show what the CPU accepted from p-net, not what it would do
+with go-profinet's answers.
+
+---
+
+## v0.7.0
+
+**Date:** 2026-11-05
+**Previous release:** v0.6.2
+
+Security hardening from a gosec/opengrep review (153 findings at low/low:
+146 fixed in code, 7 accepted with a recorded justification), new hostile-
+peer, fuzz and chaos tests, and Go 1.26. Values that used to wrap silently
+are now errors; see ERRORS.md, "Values that do not fit their field".
+
+### Breaking
+
+- **Go 1.26 or later** (was 1.23); CI runs 1.26 and 1.27. `go fix` applied.
+- Out-of-range configuration is refused with `ErrInvalidConfig` where it
+  was truncated before: `RPCPort`/`ControllerRPCPort`, MRP ring ports, MRP
+  profile intervals, controller station and MRP domain names above 240
+  octets, `rpc` `MaxFragmentBody` above 65 427 (capped), `store.OpenDir`
+  `MaxValueSize` above 2^32-1 (capped).
+- `controller.RecordClient.Read` refuses a RecordDataLength above `maxLen`
+  (its documented bound; it returned the data before).
+- `gsdml`: `ParseValueList` with a negative limit allows no values (was:
+  unbounded); `ToModel` refuses `FixedInSubslots` above 0xFFFF and a bit
+  DefaultValue wider than its BitLength or a wrapping BitOffset.
+
+### Fixed
+
+- **32-bit platforms:** a record length of 0xFFFFFFFF in a Write, a
+  WriteMultiple or a Read answer passed the length check (int -1) and
+  panicked the device or controller. Lengths are compared as uint64. CI now
+  runs the tests on linux/386 (`make test-32bit`).
+- Device: a Connect with ~4 100 expected modules got a ModuleDiffBlock with
+  a wrapped length; it is refused (CMRPC out of memory). A diagnosis record
+  grown past 64 KiB panicked the RPC server; it is answered with a read
+  error. The diagnosis reader no longer encodes under its lock. Abort
+  goroutines are tied to `Close`.
+- RPC: fragment numbers wrapped above 65 536 fragments; such a call or
+  response is refused (a FAULT for a response). Alarm: a VarPart above
+  65 535 octets is refused before it takes a sequence number.
+- Controller: a WriteMultiple answer with more results than items is
+  refused; reconnect jitter comes from crypto/rand.
+- LLDP TTL saturates to 1..65535 (a receive-only agent announced 65532);
+  netstack refuses ports outside 0..65535 and IPv4 datagrams above 65 535
+  octets; pcap refuses times outside 1970..2106 and reads a record whose
+  sub-second field is a second or more as malformed; the store opens values
+  through `os.OpenInRoot`, so a symlink cannot lead outside its directory.
+- `l2/afpacket` decodes the kernel structures with `binary.NativeEndian`
+  instead of pointer casts (two `unsafe` calls remain, for recvmsg and the
+  flags ioctl); otfnode, l2bench and examples/controller refuse flag values
+  out of range.
+
+### Tests
+
+- Hostile peers: `device/hostile_test.go`, `controller/hostile_test.go`
+  (malicious Connects, AR floods, lying record lengths, 4 GiB claims),
+  DCP responder floods, rpc client and alarm endpoint fuzzing.
+- 8 new fuzz targets (34 in all), including the device and controller RPC
+  servers end to end.
+- e2e: chaos on startup frames only, RTA ACK loss, Close in each phase.
+- profinet-interop v0.7.1 (base images pinned by digest; adapters
+  unchanged), shared workflows v3.3.1.
+
+---
+
+## v0.6.2
+
+**Date:** 2026-10-31
+**Previous release:** v0.6.1
+
+### Changed
+
+- Policy 1.2: build output in `bin/` and `release/`, a per-package coverage floor, and more tests and CI. No change in behaviour.
+
+---
+
+## v0.6.1
+
+**Date:** 2026-10-30
+**Previous release:** v0.6.0
+
+Device behaviour change; no API change.
+
+- **`MinDeviceInterval` bounds the cycle, not the send clock.** The device
+  compares it with SendClockFactor × ReductionRatio, so a device can declare
+  up to 4096 (128 ms); before, one that declared more than 128 refused every
+  Connect. Contributed by Giebisch (#52).
+  - A device that declares 32 now accepts a send clock below 1 ms when the
+    cycle reaches 1 ms.
+  - A cycle below `MinDeviceInterval` is refused with IOCRBlockReq
+    ErrorCode2 11 (ReductionRatio), as p-net does; it was 10
+    (SendClockFactor) when the send clock alone was below it.
+- **`model.Device.Validate`** refuses a `MinDeviceInterval` above 4096, so
+  `device.New` and `gsdml.FromModel` do too. Such a device refused every
+  Connect in v0.6.0. Zero stays valid and sets no lower bound.
+
+---
+
+## v0.6.0
+
+**Date:** 2026-10-29
+**Previous release:** v0.5.1
+
+Released together with profinet-interop v0.6.0 and profinetctl v0.6.0:
+from this version the three share one version number. No incompatible API
+change (apidiff against v0.5.1: additions only).
+
+- **Metrics:** `profinet.Metrics` with `NopMetrics`, on
+  `controller.Config.Metrics` and `device.Config.Metrics`: state changes,
+  connects, aborts, record accesses with their durations, alarms and the
+  controller's reconnection attempts.
+- **Backoff:** `profinet.Backoff` (exponential, with jitter); the
+  controller reconnects with it, and `DeviceConfig.ReconnectJitter` (0 to
+  1) spreads the waits of devices that failed together. Without it the
+  waits are as before.
+- The retry warning names the device once; `pnio.Status` names the CMRPC
+  error codes ("AR UUID unknown", "state conflict", …).
+- **Examples:** `observability` (log/slog, Prometheus-style counters, a
+  pulled cable and the jittered backoff) and `mrp` (a ring of three
+  bridged stations, a cut cable); both run in `make examples`, their output
+  is in examples/README.md.
+- **Docs:** the support, feature and interop matrix
+  (docs/FEATURE-STATUS.md) gains the release compatibility of the three
+  repositories and an API and engineering section; OBSERVABILITY.md
+  (Metrics), ERRORS.md (retries and backoff), API.md, docs/CONTROLLER.md.
+- **Tests:** the MRA interop tests run the 500 ms profile (a stalled
+  micro-VM made a kernel MRA client take over in the 200 ms profile).
+  The MRP ring test resends its loop check when the manager opened the
+  ring during it (Windows' timers delayed its tests); the release passed
+  the 25-run soak (351 jobs).
+- Interop: profinet-interop v0.6.0 (contract 1.2), pinned in the Makefile
+  and both interop workflows.
+
+---
+
+## v0.5.1
+
+**Date:** 2026-10-28
+**Previous release:** v0.5.0
+
+Documentation and pins; no library change (apidiff against v0.5.0: none).
+
+- docs/FEATURE-STATUS.md is the support, feature and interop matrix:
+  versions, platforms, features by role (device, controller,
+  profinetctl), and each independent implementation against each feature
+  area with profinet-interop's totals.
+- README: the automatic manager and the kernel MRP peer; the comparison
+  with other stacks gains re-parameterization, MRP and SNMP rows.
+- Corrected or completed: SECURITY.md (0.5.x supported), PROGRESS.md,
+  API.md (the MRA symbols), OBSERVABILITY.md (bridge, MRP and SNMP
+  counters, the DCP audit), TESTING.md and COVERAGE.md (26 fuzz targets,
+  coverage 97.1 % per package as of v0.5.0, the Kernel MRP tier),
+  LIMITATIONS.md, DEVICE.md and CONTROLLER.md (multiport, MRP, SNMP, DCP
+  policy, re-parameterization, S2), dated notes on the research reports.
+- Interop: profinet-interop v0.4.1 (contract 1.2; 248 pass, 0 fail, 6 n/a,
+  14 attributed deviations), pinned in the Makefile and both interop
+  workflows.
+- Tests: three timing assumptions that a loaded runner broke (the
+  automatic manager tests run the 500 ms profile; the DCP Hello spacing and
+  an RPC counter are checked without a receiver's scheduling delay).
+
+---
+
+## v0.5.0
+
+**Date:** 2026-10-28
+**Previous release:** v0.4.0
+
+The MRP automatic manager (MRA), and MRP verified against the Linux
+kernel's bridge MRP: microchip-ung/mrp runs as a peer in micro-VMs booted
+with a kernel built without switchdev. Feature coverage is not
+conformance: go-profinet is not certified, and no measured time is a
+real-time claim.
+
+No incompatible API change (apidiff against v0.4.0: additions only).
+
+- `mrp.RoleAuto` (MRA): starts as a manager; the better of two managers
+  (lower priority, then lower address: `mrp.Better`) answers the other's
+  tests with MRP_TestMgrNAck, the other gives way (MRP_TestPropagate) and
+  monitors the better managers' tests, managing again after TSTNRmax
+  intervals without one. `Status.Acting`, `Manager`, `ManagerPrio`;
+  `ManagerOption`, `NewManagerOption` (Siemens OUI, which Wireshark
+  decodes; any OUI read). `device.MRPConfig.Role` may be `mrp.RoleAuto`
+  (configuration only: PROFINET's MRP_Role has no value for it);
+  PDInterfaceMrpDataReal reports the acting role.
+- `mrp.Decode` accepts the Linux bridge's MRA test frames, whose last
+  MRP_Option claims five octets more than the frame has.
+- Verified against umrp and microchip-ung/mrp (kernel): manager, client,
+  seeded cable faults, MRA with go-profinet and with the peer the best
+  (failure and return of the manager): no loop or hole after any change;
+  measured outages 10–20 ms on the kernel ring, 200 ms profile. umrp's MRA
+  as a client keeps reclaiming the manager role (its monitor ignores the
+  manager it gave way to): recorded as its deviation.
+- Kernel MRP workflow: `scripts/mrp-kernel.sh` builds Linux 6.12 with
+  `BRIDGE_MRP` and without `NET_SWITCHDEV`; `scripts/microvm-interop.sh`
+  runs each interop test in its own virtme-ng micro-VM with a Docker daemon
+  inside (amd64, KVM). Interop harness: results written before teardown,
+  ring nodes stopped before removal, bounded removal.
+- `device`: a state that did not change is not saved again (a DCP Set
+  retransmitted by a tool), so a store keeps the previous version it
+  recovers from after a torn write.
+- Interop: profinet-interop v0.4.0, contract 1.2 (248 pass, 0 fail, 6 n/a,
+  14 attributed deviations).
+
+---
+
+## v0.4.0
+
+**Date:** 2026-10-28
+**Previous release:** v0.3.0
+
+Independent interoperability and production readiness: MRP and the SNMP
+agent tested against independent implementations, persistence,
+re-parameterization of a running AR, an allocation-free Linux transport, and
+synthetic GSDML fixtures. What each feature covers, how it is tested and
+what limits it is in [docs/FEATURE-STATUS.md](docs/FEATURE-STATUS.md); the
+program's outcome, blockers and roadmap in
+[docs/research/NEXT-PROGRAM-REPORT.md](docs/research/NEXT-PROGRAM-REPORT.md).
+Feature coverage is not conformance: go-profinet is not certified, and no
+measured time is a real-time claim.
+
+No incompatible API change (apidiff against v0.3.0). One behaviour change:
+`snmp.LLDPRemote.TimeMark` is the time of a row's last change; walks list
+every row at TimeFilter 0 and a Get answers any filter value up to it
+(before, a row appeared at its TimeMark only).
+
+- Persistence: package `store` (`Store`; `Memory`; `Dir`: CRC-32C-checked
+  files replaced atomically, the previous version kept and used after a
+  crash or corruption) and `device.Config.Store`/`StoreKey`: the permanent
+  station name and IP suite, DHCP options, I&M1–4 and resets survive a
+  restart; a temporary DCP Set clears the stored value; a failing store
+  refuses the change; `Device.StoreError`.
+- `controller.Device.Reparameterize`: PrmBegin, writes, PrmEnd and the
+  device's ApplicationReady on a running AR; the parameters are kept for
+  reconnects. Verified with profinet-py re-parameterizing go-profinet's
+  device; p-net and pnio-rs refuse PrmBegin in Data.
+- SNMP: lldpRemIndex is kept per neighbor (`lldp.Neighbor.Index`,
+  `Changed`); lldpRemTimeMark is a TimeFilter. Verified with Net-SNMP:
+  walks, errors, limits, malformed datagrams, a flood, changing neighbors.
+- MRP verified against umrp as manager and as client (profinet-interop
+  v0.3.0); microchip-ung/mrp could not run (the kernels available refuse
+  MRP on a software bridge); the interop suite builds MRP rings of veth
+  cables (`otfnode mrp`).
+- `l2/afpacket`: reads, writes and `LinkUp` allocate nothing; flood
+  throughput ×11, losses gone, 35 → 1 garbage collection per 30 s of a 1 ms
+  exchange (docs/BENCHMARKS.md, `scripts/l2-bench.sh`); the cyclic intervals
+  in a VM are unchanged.
+- GSDML: synthetic MIT fixtures (`gsdml/testdata/fixtures`: two device
+  access points with one and two ports, shared device, a compact device),
+  run as devices and controllers and parsed by profinet-py; an evidence file
+  for engineering-tool imports (none run yet).
+- Fixes: `device`: a Connect counted twice against MaxARs while its AR was
+  being established, so a second IO controller connecting at that moment was
+  refused "out of AR resources"; `l2/bridge`: statistics counted a frame
+  after it could be read.
+- Docs: `docs/research/INDEPENDENT-CONTROLLER.md` (CODESYS manual recipe),
+  `docs/research/GSDML-TOOLS.md`; a correction of v0.3.0's report: scapy has
+  no MRP dissector.
+- Interop: profinet-interop v0.3.0 (193 pass, 0 fail, 8 n/a, 8 attributed
+  deviations).
+
+---
+
+## v0.3.0
+
+**Date:** 2026-10-27
+**Previous release:** v0.2.0
+
+The rest of the software-only roadmap
+([docs/research/SOFTWARE-ONLY-ROADMAP.md](docs/research/SOFTWARE-ONLY-ROADMAP.md)):
+multiport devices, MRP, system redundancy as an experiment, SNMP, DCP
+hardening, DHCP blocks, RT_CLASS_UDP codecs and a GSDX inspector. What each
+feature covers, how it was verified and what it does not do is in
+[docs/research/FEATURE-COMPLETION-REPORT.md](docs/research/FEATURE-COMPLETION-REPORT.md).
+Feature coverage is not conformance: go-profinet is not certified, and no
+time measured on the virtual network is a real-time claim.
+
+One incompatible API change (apidiff against v0.2.0): `dcp.ResponderOptions`
+is no longer comparable with `==`, since its `Policy` holds an audit
+callback. Behaviour changes: a
+Connect that has both a bad LT and a bad RT class is refused naming the RT
+class (IOCRProperties) instead of the LT; an AlarmCR over UDP is refused
+naming its properties.
+
+- Multiport devices (roadmap 4A): `l2/bridge`, the learning switch of a
+  multiport device (CPU port, per-port local ports for LLDP and MRP,
+  forwarding/blocked states, DCP boundaries, a bounded FDB), and
+  `device.Config.Bridge`: each port has its own MAC address, LLDP agent,
+  link state, port data and peer check.
+- MRP (roadmap 4B): `mrp.New` runs a ring client or manager on a bridge
+  (200 ms and 500 ms profiles); the PROFINET MRP records 0x8050–0x8054
+  (`pnio`), `device.Config.MRP`, `Device.MRPStatus`,
+  `controller.DeviceConfig.MRP`.
+- System redundancy S2 (roadmap 3): an experiment, off by default and not
+  interoperable: `device.Config.SystemRedundancy`,
+  `controller.DeviceConfig.SystemRedundancy`, `Device.SetPrimary`,
+  `Device.RedundancyAck`; abort reasons 38–43 and the SRInfoBlock error
+  code in `pnio`.
+- SNMP (roadmap 5, for CC-B features): `snmp`, a read-only SNMPv1/v2c agent
+  with MIB-II and the LLDP-MIB; `device.Config.SNMP` (opt-in).
+- DCP: DHCP blocks of option 3 (`dcp.DHCPParameter`, `Identity.DHCP`,
+  `device.Config.DHCP`, `SetDHCP`); an opt-in policy (`dcp.Policy`,
+  `device.Config.DCPPolicy`): read-only DCP, per-source rate limits, audit
+  events. Never called a security class.
+- RT_CLASS_UDP: codecs (`rt.AppendUDPPayload`, `rt.DecodeUDP`, the UDP
+  fields of `pnio`); the device and the controller refuse it.
+- GSDX: `gsdml/gsdx`, a safe inspector of the OPC container (no PI rules,
+  signatures not verified); `gsdml.Severity` decodes from its JSON.
+- Fixes, found by soaking: `controller`: no deadlock between an AR's
+  teardown and a frame being handled (since v0.1.0); `device`: an AR being
+  replaced (a rerun) counts once against MaxARs; a shared-device handover to
+  an AR completing its startup is announced once it runs (v0.2.0);
+  `gsdml.Severity` decodes from its JSON (v0.2.0).
+- Interop: pinned to profinet-interop v0.2.1; new decoder checks for SNMP,
+  UDP-RT, the DCP DHCP blocks and the MRP records.
+- 25 fuzz targets (was 17); coverage 97.1 %.
+
+---
+
+## v0.2.0
+
+**Date:** 2026-10-27
+**Previous release:** v0.1.2
+
+The first features of the software-only roadmap
+([docs/research/SOFTWARE-ONLY-ROADMAP.md](docs/research/SOFTWARE-ONLY-ROADMAP.md)):
+DCP Hello, port checks and adjustments, GSDML validation, shared device,
+and codecs of MRP, PTCP and system redundancy. No incompatible API change
+(apidiff against v0.1.2); two behaviour changes: the IO-Device now
+accepts the IOCARs of several IO controllers (shared device) instead of
+refusing a second one, and generated GSDML no longer declares SNMP.
+Feature coverage is not conformance: go-profinet is not certified.
+
+- DCP Hello (roadmap 1A): `dcp.HelloFrame`, `Responder.StartHello` and
+  `StopHello` (bounded sequences, rate-limited across restarts, ended by a
+  DCP Set); the IO-Device sends Hello at start and on link up while no IO
+  controller is connected (`device.Config.Hello`, `HelloOptions`) and
+  reports DeviceInitiative; the IO-Controller connects through a Hello
+  without Identify (`controller.Config.IgnoreHello`, `DeviceStats.Hellos`).
+  `model.Capabilities.DCPHello` and GSDML `DCP_HelloSupported`.
+- Port checks and adjustments (roadmap 1B): `pnio` codecs of
+  PDPortDataCheck, PDPortDataAdjust, PDInterfaceAdjust, PDInterfaceDataReal
+  and the PDRealData record with the interface (`DecodePDRealDataRecord`);
+  the IO-Device evaluates CheckPeers against its LLDP neighbor (remote
+  mismatch diagnoses with alarms), applies PeerToPeerBoundary,
+  DCPBoundary and PDInterfaceAdjust, serves PDExpectedData and
+  PDInterfaceDataReal, reports the real link state, and refuses the
+  checks and adjustments it cannot honour; the IO-Controller writes
+  `DeviceConfig.PeerChecks` and verifies a topology (`CheckTopology`).
+  The LLDP agent reports changes (`AgentOptions.OnChange`), can stop
+  sending (`SetTransmit`) and forget its neighbors (`Clear`).
+- Shared device (roadmap 2): the IO-Device accepts IOCARs of several IO
+  controllers; each submodule belongs to the first AR that expects it,
+  the others see it locked (ModuleDiff ARInfo 3), get no data of it,
+  cannot write it; alarms go to the owner; when the owner leaves, the
+  submodule is handed over with a Released alarm, PrmEnd (plug) and
+  ApplicationReady (plug). The IO-Controller leaves out locked submodules,
+  takes over released ones, and `model.Device.WithSlots` builds the
+  model of a controller that owns only some modules. A closed AR now
+  invalidates only its own outputs.
+- Codecs of features without an open implementation to test behaviour
+  against (roadmap 3, 4B, 5): `mrp` (MRP frames), `ptcp` (PTCP delay
+  frames), `pnio.SRInfoBlock`, `pnio.ARSetID`, `pnio.MCRBlockReq`, the
+  IOCARSR DataStatus codes in `rt`; golden vectors, fuzz targets, tshark
+  and scapy decode them without a warning.
+- Generated GSDML no longer declares SNMP in `SupportedProtocols`: the
+  device has no SNMP agent.
+- `docs/research/SOFTWARE-ONLY-ROADMAP.md` and its evidence files.
+- GSDML validation (roadmap 1C): `gsdml.Check` grades every issue as
+  error, warning or unvalidated and names its rule; semantic rules for IO
+  data that does not fit an RT frame (error), slots against PhysicalSlots
+  and AllowedInSlots, record indexes, module ident numbers, interface and
+  port subslots and reduction ratios (warnings, each with its basis);
+  elements and attributes outside the catalog and newer schema versions
+  are reported as unvalidated. `Validate` still fails on errors only.
+- `controller`: `Device.WaitState` returns only after the `OnState`
+  callback of the state it waited for has run, as documented; before, it
+  could return in between.
+- `device`: a controller that connects anew before the device saw its old
+  AR end replaces that AR, which hands its submodules to the new one
+  (before, they were locked until the old AR timed out, or went to
+  another controller); `SendAlarm` no longer reads the alarm endpoint of
+  an AR that is still being set up (data race).
+- Tests: a failed e2e test prints the logs of its devices and
+  controllers; tests that are not about the watchdog ride out CI runner
+  stalls of seconds. Soaked: every CI job 25 times in parallel, green.
+- Interop: pinned to profinet-interop v0.1.3, whose matrix covers the new
+  features (p-net 55 checks pass, 0 fail).
+
+---
+
+## v0.1.2
+
+**Date:** 2026-10-26
+**Previous release:** v0.1.1
+
+Fixes found by soaking every CI job and the interop suite 25 times in
+parallel. No API change.
+
+- `device`: `Handler.StateChanged` reports the transitions of an AR in
+  order. A transition caused while the previous one was being reported
+  (PrmBegin right after Data) could be reported first.
+- `rpc`: the client no longer drops response fragments when they arrive
+  faster than the call takes them; a large fragmented response could time
+  out on a loaded host because every retransmission lost the same
+  fragments.
+- `l2/bpf`: a closed port returns `ErrClosed` instead of frames left over
+  from its last read.
+- Tests: mux tests wait until a frame is fully handled; the real Layer 2
+  test tolerates scheduler stalls of a CI runner; the AF_PACKET close test
+  reads past frames the kernel sends.
+- Interop: pinned to profinet-interop v0.1.1 (tshark decodes PNIO RPC on
+  any ephemeral port); otfnode asks for a 32-cycle data hold; a failing
+  test logs otfnode's report and keeps its captures.
+- CI: the Soak workflow (every job N times in parallel, own chaos seeds);
+  Intel macOS on `macos-15-intel` (GitHub retired `macos-13`).
+
+---
+
+## v0.1.1
+
+**Date:** 2026-10-26
+**Previous release:** v0.1.0
+
+No code change.
+
+- The interop suite (`make interop-images`, the Interop workflow) builds the
+  reference images from profinet-interop v0.1.0 instead of its `main`
+  branch; the Interop workflow's `interop_ref` input still overrides it.
+- Documentation names the released versions (SECURITY.md, this file) and
+  links profinet-interop's matrix at v0.1.0.
+
+---
+
+## v0.1.0
+
+**Date:** 2026-10-26
+
+First version.
+
+- IO-Controller (`controller`): DCP resolution and IP assignment, legacy
+  (RT_CLASS_1) and advanced (RT_CLASS_2) startup, parameterization, cyclic
+  data, alarms, records, reconnect with backoff; `RecordClient` with
+  ReadImplicit; device access ARs (`OpenSupervisor`); `Device.AR`.
+- IO-Device (`device`): DCP responder, LLDP, Connect/Read/Write/Control/
+  Release, IOCAR and IOSAR, several ARs, ModuleDiff, cyclic data with
+  watchdogs, alarms and diagnosis, I&M0–4, RealIdentificationData,
+  PDPortDataReal and PDRealData.
+- DCP, LLDP, CL DCE/RPC, PNIO blocks, RT and RTA codecs and machines.
+- GSDML: generated types from an independent catalog, parse, validate,
+  encode, model conversion.
+- Raw Ethernet backends for Linux, macOS/BSD and Windows; virtual Ethernet
+  with fault injection; ARP/IPv4/UDP stack for it.
+- Verified against p-net, pnio-rs, profinet-py and pnio-dcp
+  ([INTEROPERABILITY.md](INTEROPERABILITY.md)).
+
+---

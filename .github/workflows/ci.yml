@@ -1,0 +1,200 @@
+# Called by pr.yml on every pull request that is not documentation only;
+# dispatch it to run it on a branch without a pull request.
+name: CI
+run-name: "CI (${{ github.event_name }}) on ${{ github.ref_name }} by @${{ github.actor }}"
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  ci:
+    uses: otfabric/.github/.github/workflows/go-ci.yml@v3.8.0
+    with:
+      # otfabric-policy runs in docs.yml, on every pull request and push to main.
+      run-policy: false
+      run-govulncheck: true
+      coverage-min: "90"
+      fuzz-time: 10s
+      codecov-name: go-profinet
+      # Coverage across the library packages, as make coverage measures it:
+      # the e2e suite and the controller and device tests exercise each
+      # other's packages. The raw-socket backends need privileges and are
+      # measured by the L2 jobs below. make coverpkg-check keeps it equal
+      # to COVER_PKGS.
+      coverpkg: >-
+        github.com/otfabric/go-profinet,github.com/otfabric/go-profinet/alarm,github.com/otfabric/go-profinet/controller,github.com/otfabric/go-profinet/dcp,github.com/otfabric/go-profinet/device,github.com/otfabric/go-profinet/ethernet,github.com/otfabric/go-profinet/gsdml,github.com/otfabric/go-profinet/gsdml/gsdx,github.com/otfabric/go-profinet/gsdml/typed,github.com/otfabric/go-profinet/gsdml/versions/v100,github.com/otfabric/go-profinet/gsdml/versions/v200,github.com/otfabric/go-profinet/gsdml/versions/v210,github.com/otfabric/go-profinet/gsdml/versions/v220,github.com/otfabric/go-profinet/gsdml/versions/v225,github.com/otfabric/go-profinet/gsdml/versions/v230,github.com/otfabric/go-profinet/gsdml/versions/v231,github.com/otfabric/go-profinet/gsdml/versions/v232,github.com/otfabric/go-profinet/gsdml/versions/v233,github.com/otfabric/go-profinet/gsdml/versions/v234,github.com/otfabric/go-profinet/gsdml/versions/v235,github.com/otfabric/go-profinet/gsdml/versions/v240,github.com/otfabric/go-profinet/gsdml/versions/v241,github.com/otfabric/go-profinet/gsdml/versions/v242,github.com/otfabric/go-profinet/gsdml/versions/v243,github.com/otfabric/go-profinet/gsdml/versions/v244,github.com/otfabric/go-profinet/gsdml/versions/v245,github.com/otfabric/go-profinet/gsdml/versions/v246,github.com/otfabric/go-profinet/internal/capture,github.com/otfabric/go-profinet/internal/guard,github.com/otfabric/go-profinet/internal/leakcheck,github.com/otfabric/go-profinet/internal/logx,github.com/otfabric/go-profinet/internal/xsd,github.com/otfabric/go-profinet/internal/xsdc,github.com/otfabric/go-profinet/l2,github.com/otfabric/go-profinet/l2/bridge,github.com/otfabric/go-profinet/l2/osport,github.com/otfabric/go-profinet/lldp,github.com/otfabric/go-profinet/model,github.com/otfabric/go-profinet/mrp,github.com/otfabric/go-profinet/netstack,github.com/otfabric/go-profinet/pcap,github.com/otfabric/go-profinet/pnio,github.com/otfabric/go-profinet/ptcp,github.com/otfabric/go-profinet/rpc,github.com/otfabric/go-profinet/rt,github.com/otfabric/go-profinet/snmp,github.com/otfabric/go-profinet/store,github.com/otfabric/go-profinet/vnet
+      go-versions: '["1.26", "1.27"]'
+      timeout-minutes: 25
+      # The shared workflow runs tests with -timeout=120s; the end-to-end
+      # and chaos suite takes longer on a loaded runner and has its own job
+      # (e2e below).
+      test-exclude-regex: "(/example(s)?($|/)|/cmd($|/)|/e2e$)"
+    secrets: inherit
+
+  # RELEASE.md in the format the shared release workflow reads: without
+  # it a release body is a commit log.
+  release-notes:
+    name: Release notes format
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: make release-notes-check
+
+  # The end-to-end, chaos, chaos monkey and leak tests, with the race
+  # detector and a timeout that fits them.
+  e2e:
+    name: End to end and chaos (race)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+      - run: go test -race -count=1 -timeout=20m ./e2e
+        env:
+          GOWORK: "off"
+
+  # The coverage gate of the library: at least 90% of the statements, and
+  # 85% of each package.
+  coverage:
+    name: Coverage ≥ 90%
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+      - run: make coverage-check coverage-pkg-check
+      - name: Coverage by package
+        run: scripts/coverage-by-package.sh coverage.out >> "$GITHUB_STEP_SUMMARY"
+
+  # The generated GSDML types and SCHEMA.md follow gsdml/schema/catalog.json.
+  generate:
+    name: Generated code
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+      - run: make generate-check coverpkg-check
+
+  # Native runners for every supported platform: unit and e2e tests run on
+  # each, not only a cross-compilation.
+  platforms:
+    name: Tests on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, macos-latest, windows-latest, windows-11-arm]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+      - run: go vet ./...
+        env:
+          GOWORK: "off"
+      - run: go test -count=1 ./...
+        env:
+          GOWORK: "off"
+          PROFINET_CHAOS_RUNS: "1"
+
+  # Every package builds for every platform the backends support.
+  cross:
+    name: Cross builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+      - run: make cross
+
+  # 32-bit int: a uint32 wire length converted to int is negative there,
+  # which 64-bit tests cannot see.
+  test-32bit:
+    name: Tests on linux/386
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+      - run: make test-32bit
+        env:
+          GOWORK: "off"
+
+  # The real Layer 2 tests on Linux: AF_PACKET on a veth pair, as root.
+  l2-linux:
+    name: Real Layer 2 (Linux AF_PACKET)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+      - name: veth pair
+        run: |
+          sudo ip link add pnA type veth peer name pnB
+          sudo ip link set pnA up
+          sudo ip link set pnB up
+          sudo sysctl -qw net.ipv6.conf.pnA.disable_ipv6=1 net.ipv6.conf.pnB.disable_ipv6=1
+      - name: Tests as root
+        run: |
+          go test -c -race -cover -coverpkg=./l2/... -o afpacket.test ./l2/afpacket
+          go test -c -race -o e2e.test ./e2e
+          sudo PROFINET_L2_IFACE_A=pnA PROFINET_L2_IFACE_B=pnB ./afpacket.test -test.v -test.count=1 -test.coverprofile=l2.out
+          sudo PROFINET_L2_IFACE_A=pnA PROFINET_L2_IFACE_B=pnB ./e2e.test -test.v -test.count=1 -test.run TestRealL2
+          go tool cover -func=l2.out | tail -1 >> "$GITHUB_STEP_SUMMARY"
+        env:
+          GOWORK: "off"
+
+  # The real Layer 2 tests on macOS: BPF on a feth pair, as root.
+  l2-macos:
+    name: Real Layer 2 (macOS BPF)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+      - name: feth pair
+        run: |
+          sudo ifconfig feth0 create
+          sudo ifconfig feth1 create
+          sudo ifconfig feth0 peer feth1
+          sudo ifconfig feth0 up
+          sudo ifconfig feth1 up
+      - name: Tests as root
+        run: |
+          go test -c -race -o e2e.test ./e2e
+          go test -c -race -cover -coverpkg=./l2/... -o bpf.test ./l2/bpf
+          sudo PROFINET_L2_IFACE_A=feth0 PROFINET_L2_IFACE_B=feth1 ./bpf.test -test.v -test.count=1 -test.coverprofile=l2.out
+          sudo PROFINET_L2_IFACE_A=feth0 PROFINET_L2_IFACE_B=feth1 ./e2e.test -test.v -test.count=1 -test.run TestRealL2
+        env:
+          GOWORK: "off"
+
+  # The self-contained examples must keep running as they are.
+  examples:
+    name: Examples
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+      - run: make build examples
