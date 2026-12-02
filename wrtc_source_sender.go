@@ -43,6 +43,11 @@ func (sender *WRTC_Source_Sender) onTracksReady(localTrackVideo *webrtc.TrackLoc
 	sender.statusMutex.Lock()
 	defer sender.statusMutex.Unlock()
 
+	// The sender may have been replaced/closed concurrently.
+	if sender.closed {
+		return
+	}
+
 	// Set video track
 	sender.localTrackVideo = localTrackVideo
 	sender.hasVideo = localTrackVideo != nil
@@ -68,6 +73,10 @@ func (sender *WRTC_Source_Sender) onTracksReady(localTrackVideo *webrtc.TrackLoc
 func (sender *WRTC_Source_Sender) runAfterTracksReady() {
 	sender.statusMutex.Lock()
 	defer sender.statusMutex.Unlock()
+
+	if sender.closed {
+		return
+	}
 
 	if !sender.hasVideo && !sender.hasAudio {
 		return // Nothing to do
@@ -161,11 +170,11 @@ func (sender *WRTC_Source_Sender) runAfterTracksReady() {
 // Called if the peer connection is disconnected
 func (sender *WRTC_Source_Sender) onClose() {
 	sender.statusMutex.Lock()
-	defer sender.statusMutex.Unlock()
-
 	sender.peerConnection = nil
+	sender.statusMutex.Unlock()
 
-	// Remove the sender from the node
+	// Remove the sender from the node without holding the sender mutex,
+	// to avoid a lock-order cycle with the node status lock.
 	sender.node.onSenderClosed(sender)
 }
 
@@ -258,22 +267,30 @@ func (sender *WRTC_Source_Sender) onAnswer(answerJSON string) {
 	}
 }
 
-// Close the sender
+// Close the sender. Idempotent.
 func (sender *WRTC_Source_Sender) close() {
 	sender.statusMutex.Lock()
-	defer sender.statusMutex.Unlock()
+
+	if sender.closed {
+		sender.statusMutex.Unlock()
+		return
+	}
 
 	sender.closed = true
 
-	if sender.peerConnection != nil {
-		sender.peerConnection.OnICECandidate(nil)
-		sender.peerConnection.OnConnectionStateChange(nil)
-		sender.peerConnection.Close()
+	peerConnection := sender.peerConnection
+	sender.peerConnection = nil
+
+	if peerConnection != nil {
+		peerConnection.OnICECandidate(nil)
+		peerConnection.OnConnectionStateChange(nil)
+		peerConnection.Close()
 	}
 
-	sender.peerConnection = nil
 	sender.hasAudio = false
 	sender.hasVideo = false
 	sender.localTrackAudio = nil
 	sender.localTrackVideo = nil
+
+	sender.statusMutex.Unlock()
 }

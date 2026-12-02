@@ -49,6 +49,12 @@ func (sink *WRTC_Sink) onTracksReady(localTrackVideo *webrtc.TrackLocalStaticRTP
 	sink.statusMutex.Lock()
 	defer sink.statusMutex.Unlock()
 
+	// The sink may have been closed (client CLOSE / disconnect) while the
+	// tracks were becoming ready; do not restart media for a released request.
+	if sink.closed {
+		return
+	}
+
 	// Set video track
 	sink.localTrackVideo = localTrackVideo
 	sink.hasVideo = localTrackVideo != nil
@@ -96,6 +102,10 @@ func (sink *WRTC_Sink) onTracksClosed(localTrackVideo *webrtc.TrackLocalStaticRT
 func (sink *WRTC_Sink) runAfterTracksReady() {
 	sink.statusMutex.Lock()
 	defer sink.statusMutex.Unlock()
+
+	if sink.closed {
+		return // Sink was released before media started
+	}
 
 	if !sink.hasVideo && !sink.hasAudio {
 		return // Nothing to do
@@ -252,23 +262,40 @@ func (sink *WRTC_Sink) reconnect() {
 	}
 }
 
-// Close the sink
+// Close the sink.
+//
+// Idempotent: concurrent or repeated calls (client CLOSE racing with socket
+// disconnect cleanup) perform the peer connection teardown and the node
+// registry removal exactly once. The node removal runs without holding the
+// sink mutex to avoid lock-order cycles with the node status lock.
 func (sink *WRTC_Sink) close() {
 	sink.statusMutex.Lock()
-	defer sink.statusMutex.Unlock()
+
+	if sink.closed {
+		sink.statusMutex.Unlock()
+		return
+	}
 
 	sink.closed = true
 
-	if sink.peerConnection != nil {
-		sink.peerConnection.OnICECandidate(nil)
-		sink.peerConnection.OnConnectionStateChange(nil)
-		sink.peerConnection.Close()
+	peerConnection := sink.peerConnection
+	sink.peerConnection = nil
+
+	if peerConnection != nil {
+		peerConnection.OnICECandidate(nil)
+		peerConnection.OnConnectionStateChange(nil)
 	}
 
-	sink.peerConnection = nil
 	sink.hasAudio = false
 	sink.hasVideo = false
 	sink.localTrackAudio = nil
 	sink.localTrackVideo = nil
+
+	sink.statusMutex.Unlock()
+
+	if peerConnection != nil {
+		_ = peerConnection.Close()
+	}
+
 	sink.node.removeSink(sink)
 }

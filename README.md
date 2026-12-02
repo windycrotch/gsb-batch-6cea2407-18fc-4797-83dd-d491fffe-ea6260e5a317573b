@@ -18,6 +18,46 @@ go build
 
 The build command will create a binary in the current directory, called `webrtc-cdn`, or `webrtc-cdn.exe` if you are using Windows.
 
+## Testing
+
+The repository includes an hermetic test suite for the signaling request
+lifecycle (per-socket request quota, `request-id` uniqueness and request
+release/reclamation). The tests use an in-memory fake websocket
+(`gsbFakeWS`) and the real node registry state; they do **not** require
+Redis, external services or real WebRTC media (the PUBLISH media startup is
+replaced by a no-op hook in the test handler). One additional test spins up a
+loopback `httptest` websocket server with the real gorilla client to verify
+the transport abstraction and disconnect cleanup.
+
+Run the whole suite with:
+
+```
+go test ./...
+```
+
+For the concurrency/reclaim tests, run with the race detector and repeated
+iterations:
+
+```
+go test -race -count=3 ./...
+```
+
+The covered behavior includes:
+
+- `MAX_REQUESTS_PER_SOCKET` is a hard cap: the request over the limit receives
+  `LIMIT_REQUESTS` and creates no source/sink/relay; freeing one slot lets a
+  new request succeed immediately.
+- Duplicate `request-id` on the same connection receives `PROTOCOL_ERROR` and
+  leaves the existing request unchanged (the id can be reused after release).
+- Client `CLOSE`, the source-close `CLOSE` notification and whole-websocket
+  disconnect all remove the request from the connection table **and** the node
+  registry and decrement the quota exactly once; repeated releases and
+  `ANSWER`/`CANDIDATE` for released ids are ignored.
+- Viewer groups are keyed by stream id: the last viewer leaving removes the
+  group and its relay, while remaining viewers keep the relay alive.
+- Concurrent active-close and disconnect-reclaim converge to the same final
+  state as a serial close (verified under `-race`).
+
 ## Docker Image
 
 You can find the docker image for this project available in Docker Hub: [https://hub.docker.com/r/asanrom/webrtc-cdn](https://hub.docker.com/r/asanrom/webrtc-cdn)

@@ -51,10 +51,52 @@ func (source *WRTC_Source) init() {
 	source.statusMutex = &sync.Mutex{}
 }
 
+// tracks returns the current local track pointers.
+// Safe to call from any goroutine.
+func (source *WRTC_Source) tracks() (videoTrack *webrtc.TrackLocalStaticRTP, audioTrack *webrtc.TrackLocalStaticRTP) {
+	source.statusMutex.Lock()
+	defer source.statusMutex.Unlock()
+
+	return source.localTrackVideo, source.localTrackAudio
+}
+
+// beginShutdown performs the one-time closed transition, detaches the
+// PeerConnection callbacks and returns the PeerConnection so the caller can
+// close it without holding the source mutex. It returns nil when the source
+// was already closed.
+func (source *WRTC_Source) beginShutdown() *webrtc.PeerConnection {
+	source.statusMutex.Lock()
+	defer source.statusMutex.Unlock()
+
+	if source.closed {
+		return nil
+	}
+
+	source.closed = true
+
+	peerConnection := source.peerConnection
+	source.peerConnection = nil
+
+	if peerConnection != nil {
+		peerConnection.OnICECandidate(nil)
+		peerConnection.OnConnectionStateChange(nil)
+		peerConnection.OnTrack(nil)
+	}
+
+	return peerConnection
+}
+
 // Creates the connection and generates the offer
 func (source *WRTC_Source) run() {
 	source.statusMutex.Lock()
 	defer source.statusMutex.Unlock()
+
+	// A concurrent CLOSE / disconnect may have shut the source down before
+	// this goroutine acquired the mutex; never start a peer connection for a
+	// released request.
+	if source.closed {
+		return
+	}
 
 	peerConnectionConfig := loadWebRTCConfig() // Load config
 
@@ -254,44 +296,42 @@ func (source *WRTC_Source) onAnswer(answerJSON string) {
 // CLOSE
 
 // Peer connection closed
+//
+// This is invoked from the PeerConnection state-change callback (its own
+// goroutine) when the publisher's media session ends. The shutdown transition
+// is idempotent, so a concurrent client CLOSE or socket disconnect racing
+// with this callback converges to a single release.
 func (source *WRTC_Source) onClose() {
-	source.statusMutex.Lock()
-	defer source.statusMutex.Unlock()
+	peerConnection := source.beginShutdown()
 
-	if source.closed {
-		return
+	if peerConnection != nil {
+		_ = peerConnection.Close()
 	}
-	source.closed = true
 
-	// Send close message to the connection
+	// Release the connection request table/quota and send the CLOSE
+	// notification to the client. These calls must happen without holding
+	// the source mutex, otherwise they could deadlock against a concurrent
+	// handler-driven close.
 	source.connection.sendSourceClose(source.requestId, source.sid)
 
-	// Deregister source
+	// Deregister source from the node registry (identity-aware).
 	source.node.onSourceClosed(source)
 }
 
 // Source manually closed
+//
+// notifyConnection: send a CLOSE notification to the owning client and release
+// its connection request slot.
+// deregister: remove the source from the node registry.
 func (source *WRTC_Source) close(notifyConnection bool, deregister bool) {
-	source.statusMutex.Lock()
-	defer source.statusMutex.Unlock()
+	peerConnection := source.beginShutdown()
 
-	if source.closed {
-		return
+	if peerConnection != nil {
+		_ = peerConnection.Close()
 	}
 
-	source.closed = true
-
-	if source.peerConnection != nil {
-		// Close the peer connection
-		source.peerConnection.OnConnectionStateChange(nil)
-		source.peerConnection.OnICECandidate(nil)
-		source.peerConnection.OnTrack(nil)
-		source.peerConnection.Close()
-	}
-
-	source.peerConnection = nil
-
-	// Send close message to the connection
+	// Send close message to the connection (releases the request table entry
+	// and quota exactly once via the handler's idempotent path).
 	if notifyConnection {
 		source.connection.sendSourceClose(source.requestId, source.sid)
 	}

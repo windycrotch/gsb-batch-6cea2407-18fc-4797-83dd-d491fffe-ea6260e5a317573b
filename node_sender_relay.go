@@ -8,17 +8,18 @@ package main
 // it will create a sender for the node that requested the connection
 func (node *WebRTC_CDN_Node) receiveConnectMessage(from string, sid string) {
 	node.mutexStatus.Lock()
-	defer node.mutexStatus.Unlock()
 
 	source := node.sources[sid]
 
 	if source == nil {
+		node.mutexStatus.Unlock()
 		return // Ignore, no source available
 	}
 
+	var oldSender *WRTC_Source_Sender
 	if node.senders[sid] != nil && node.senders[sid][from] != nil {
 		// Close previous sender
-		node.senders[sid][from].close()
+		oldSender = node.senders[sid][from]
 	}
 
 	// Create a sender
@@ -36,9 +37,19 @@ func (node *WebRTC_CDN_Node) receiveConnectMessage(from string, sid string) {
 
 	node.senders[sid][from] = &sender
 
-	if node.sources[sid] != nil && node.sources[sid].ready {
+	// Capture whether the source tracks are already available.
+	sourceReady := source.ready
+
+	node.mutexStatus.Unlock()
+
+	// Tear down the previous sender outside the node lock.
+	if oldSender != nil {
+		oldSender.close()
+	}
+
+	if sourceReady {
 		// Tracks already available
-		sender.onTracksReady(node.sources[sid].localTrackVideo, node.sources[sid].localTrackAudio)
+		sender.onTracksReady(source.localTrackVideo, source.localTrackAudio)
 	}
 }
 
@@ -60,10 +71,16 @@ func (node *WebRTC_CDN_Node) onSenderClosed(sender *WRTC_Source_Sender) {
 // This message is managed by the sender
 func (node *WebRTC_CDN_Node) receiveAnswerMessage(from string, sid string, sdp string) {
 	node.mutexStatus.Lock()
-	defer node.mutexStatus.Unlock()
 
-	if node.senders[sid] != nil && node.senders[sid][from] != nil {
-		node.senders[sid][from].onAnswer(sdp)
+	var sender *WRTC_Source_Sender
+	if node.senders[sid] != nil {
+		sender = node.senders[sid][from]
+	}
+
+	node.mutexStatus.Unlock()
+
+	if sender != nil {
+		sender.onAnswer(sdp)
 	}
 }
 
@@ -71,45 +88,56 @@ func (node *WebRTC_CDN_Node) receiveAnswerMessage(from string, sid string, sdp s
 // It may be forwarded to a sender or a relay
 func (node *WebRTC_CDN_Node) receiveCandidateMessage(from string, sid string, candidate string) {
 	node.mutexStatus.Lock()
-	defer node.mutexStatus.Unlock()
 
 	// Check senders
-	if node.senders[sid] != nil && node.senders[sid][from] != nil {
-		node.senders[sid][from].onICECandidate(candidate)
+	var sender *WRTC_Source_Sender
+	if node.senders[sid] != nil {
+		sender = node.senders[sid][from]
 	}
 
 	// Check relays
-	if node.relays[sid] != nil {
-		node.relays[sid].onICECandidate(candidate)
+	relay := node.relays[sid]
+
+	node.mutexStatus.Unlock()
+
+	if sender != nil {
+		sender.onICECandidate(candidate)
+	}
+
+	if relay != nil {
+		relay.onICECandidate(candidate)
 	}
 }
 
 // Called when an INFO message is received
 func (node *WebRTC_CDN_Node) receiveInfoMessage(from string, sid string) {
 	node.mutexStatus.Lock()
-	defer node.mutexStatus.Unlock()
 
 	// If we receive an INFO message from another node
 	// and we have an existing connection for that stream,
 	// we must close it to prevent duplicates
+	var oldSource *WRTC_Source
 	if node.sources[sid] != nil {
-		// Close the old source
-		s := node.sources[sid]
-		s.close(true, false)
+		oldSource = node.sources[sid]
 		delete(node.sources, sid)
 	}
 
 	// If we have any pending sinks for that stream,
 	// we create a relay for that source
-	if node.sinks[sid] != nil && len(node.sinks[sid]) > 0 {
+	createRelay := node.sinks[sid] != nil && len(node.sinks[sid]) > 0
+
+	var oldRelay *WRTC_Relay
+	var relay *WRTC_Relay
+
+	if createRelay {
 		// Close old relay
 		if node.relays[sid] != nil {
-			node.relays[sid].close()
+			oldRelay = node.relays[sid]
 			delete(node.relays, sid)
 		}
 
 		// Create new relay
-		relay := WRTC_Relay{
+		relay = &WRTC_Relay{
 			sid:      sid,
 			remoteId: from,
 			node:     node,
@@ -117,8 +145,24 @@ func (node *WebRTC_CDN_Node) receiveInfoMessage(from string, sid string) {
 
 		relay.init()
 
-		node.relays[sid] = &relay
+		node.relays[sid] = relay
+	}
 
+	node.mutexStatus.Unlock()
+
+	// Tear down replaced objects and send inter-node messages outside
+	// the node status lock.
+	if oldSource != nil {
+		// notifyConnection=true sends a CLOSE to the old publisher;
+		// deregister=false because we already removed the map entry above.
+		oldSource.close(true, false)
+	}
+
+	if oldRelay != nil {
+		oldRelay.close()
+	}
+
+	if relay != nil {
 		// Send a connect message
 		node.sendConnectMessage(from, sid)
 	}
@@ -128,10 +172,13 @@ func (node *WebRTC_CDN_Node) receiveInfoMessage(from string, sid string) {
 // This message is managed by the relay
 func (node *WebRTC_CDN_Node) receiveOfferMessage(sid string, data string, hasVideo bool, hasAudio bool) {
 	node.mutexStatus.Lock()
-	defer node.mutexStatus.Unlock()
 
-	if node.relays[sid] != nil {
-		go node.relays[sid].onOffer(data, hasVideo, hasAudio)
+	relay := node.relays[sid]
+
+	node.mutexStatus.Unlock()
+
+	if relay != nil {
+		go relay.onOffer(data, hasVideo, hasAudio)
 	}
 }
 
@@ -139,35 +186,61 @@ func (node *WebRTC_CDN_Node) receiveOfferMessage(sid string, data string, hasVid
 // This means the tracks are available
 func (node *WebRTC_CDN_Node) onRelayReady(relay *WRTC_Relay) {
 	node.mutexStatus.Lock()
-	defer node.mutexStatus.Unlock()
 
 	relay.ready = true
 
-	// Notify sinks
+	// Notify sinks, snapshotting them under the lock first.
+	var sinks []*WRTC_Sink
 	if node.sinks[relay.sid] != nil {
 		for _, sink := range node.sinks[relay.sid] {
-			sink.onTracksReady(relay.localTrackVideo, relay.localTrackAudio)
+			sinks = append(sinks, sink)
 		}
+	}
+
+	node.mutexStatus.Unlock()
+
+	// Track pointers are read while the relay status mutex is held by the
+	// WebRTC OnTrack callback that invoked this method.
+	for _, sink := range sinks {
+		sink.onTracksReady(relay.localTrackVideo, relay.localTrackAudio)
 	}
 }
 
 // Called when a relay is closed
 func (node *WebRTC_CDN_Node) onRelayClosed(relay *WRTC_Relay) {
 	node.mutexStatus.Lock()
-	defer node.mutexStatus.Unlock()
+
+	// Identity-aware removal: a replacement relay or a viewer-driven cleanup
+	// may already have removed this entry.
+	if node.relays[relay.sid] != relay {
+		node.mutexStatus.Unlock()
+		return
+	}
 
 	delete(node.relays, relay.sid)
 
 	// Any sinks waiting, tell them the tracks are closed
-	if node.sinks[relay.sid] != nil {
-		for _, sink := range node.sinks[relay.sid] {
-			sink.onTracksClosed(relay.localTrackVideo, relay.localTrackAudio)
+	var sinks []*WRTC_Sink
+	hasSinks := false
+
+	if group := node.sinks[relay.sid]; group != nil {
+		hasSinks = len(group) > 0
+		for _, sink := range group {
+			sinks = append(sinks, sink)
 		}
+	}
+
+	node.mutexStatus.Unlock()
+
+	videoTrack, audioTrack := relay.tracks()
+
+	for _, sink := range sinks {
+		sink.onTracksClosed(videoTrack, audioTrack)
 	}
 
 	// If there are sinks for that stream ID
 	// and there are no source, try resolving it
-	if node.sinks[relay.sid] != nil && len(node.sinks[relay.sid]) > 0 {
+	if hasSinks {
 		node.sendResolveMessage(relay.sid)
 	}
 }

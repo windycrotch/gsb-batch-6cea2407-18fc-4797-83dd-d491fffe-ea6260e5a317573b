@@ -15,7 +15,6 @@ func (node *WebRTC_CDN_Node) getSinkID() uint64 {
 // Registers a sink
 func (node *WebRTC_CDN_Node) registerSink(sink *WRTC_Sink) {
 	node.mutexStatus.Lock()
-	defer node.mutexStatus.Unlock()
 
 	if node.sinks[sink.sid] == nil {
 		node.sinks[sink.sid] = make(map[uint64]*WRTC_Sink)
@@ -23,15 +22,29 @@ func (node *WebRTC_CDN_Node) registerSink(sink *WRTC_Sink) {
 
 	node.sinks[sink.sid][sink.sinkId] = sink
 
-	// Is there a ready source for it?
-	if node.sources[sink.sid] != nil && node.sources[sink.sid].ready {
-		sink.onTracksReady(node.sources[sink.sid].localTrackVideo, node.sources[sink.sid].localTrackAudio)
+	// Determine whether tracks are already available. The object pointers are
+	// write-once and the ready flags are published under mutexStatus, so the
+	// snapshot is safe to use after releasing the lock.
+	var readySource *WRTC_Source
+	var readyRelay *WRTC_Relay
+
+	if source := node.sources[sink.sid]; source != nil && source.ready {
+		readySource = source
+	} else if relay := node.relays[sink.sid]; relay != nil && relay.ready {
+		readyRelay = relay
+	}
+
+	node.mutexStatus.Unlock()
+
+	// Notify the sink outside the node status lock to avoid lock-order
+	// cycles with the sink's own mutex and close path.
+	if readySource != nil {
+		sink.onTracksReady(readySource.localTrackVideo, readySource.localTrackAudio)
 		return
 	}
 
-	// Is there a relay for it?
-	if node.relays[sink.sid] != nil && node.relays[sink.sid].ready {
-		sink.onTracksReady(node.relays[sink.sid].localTrackVideo, node.relays[sink.sid].localTrackAudio)
+	if readyRelay != nil {
+		sink.onTracksReady(readyRelay.localTrackVideo, readyRelay.localTrackAudio)
 		return
 	}
 
@@ -40,29 +53,41 @@ func (node *WebRTC_CDN_Node) registerSink(sink *WRTC_Sink) {
 	node.sendResolveMessage(sink.sid)
 }
 
-// Removes a sink
+// Removes a sink.
+//
+// The removal is identity-aware and idempotent: removing a sink that is not
+// registered anymore is a no-op. When the last viewer of a stream leaves, the
+// stream group and its relay are removed together; if other viewers remain,
+// the relay is left running.
+//
+// The relay is closed outside the node status lock, because relay close takes
+// the relay mutex and may interact with relay state callbacks.
 func (node *WebRTC_CDN_Node) removeSink(sink *WRTC_Sink) {
 	node.mutexStatus.Lock()
-	defer node.mutexStatus.Unlock()
 
-	if node.sinks[sink.sid] == nil {
+	group := node.sinks[sink.sid]
+	if group == nil || group[sink.sinkId] == nil {
+		node.mutexStatus.Unlock()
 		return
 	}
 
-	if node.sinks[sink.sid][sink.sinkId] == nil {
-		return
-	}
+	delete(group, sink.sinkId)
 
-	delete(node.sinks[sink.sid], sink.sinkId)
+	var relayToClose *WRTC_Relay
 
-	if len(node.sinks[sink.sid]) == 0 {
+	if len(group) == 0 {
+		// Last viewer left: remove the stream group and the relay.
 		delete(node.sinks, sink.sid)
 
-		// No more sinks for that stream means there is no need for relays
-		// Remove it
-		if node.relays[sink.sid] != nil {
-			node.relays[sink.sid].close()
+		if relay := node.relays[sink.sid]; relay != nil {
+			relayToClose = relay
 			delete(node.relays, sink.sid)
 		}
+	}
+
+	node.mutexStatus.Unlock()
+
+	if relayToClose != nil {
+		relayToClose.close()
 	}
 }

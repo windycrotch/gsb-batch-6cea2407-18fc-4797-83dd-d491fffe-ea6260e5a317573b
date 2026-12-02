@@ -18,7 +18,8 @@ type WRTC_Relay struct {
 
 	node *WebRTC_CDN_Node // Reference to the node
 
-	ready bool
+	ready  bool
+	closed bool // True once the relay has been shut down
 
 	peerConnection *webrtc.PeerConnection
 	statusMutex    *sync.Mutex
@@ -33,13 +34,61 @@ type WRTC_Relay struct {
 // Initialize
 func (relay *WRTC_Relay) init() {
 	relay.ready = false
+	relay.closed = false
 	relay.statusMutex = &sync.Mutex{}
+}
+
+// isClosed reports whether the relay has been shut down.
+func (relay *WRTC_Relay) isClosed() bool {
+	relay.statusMutex.Lock()
+	defer relay.statusMutex.Unlock()
+	return relay.closed
+}
+
+// tracks returns the current local track pointers.
+func (relay *WRTC_Relay) tracks() (videoTrack *webrtc.TrackLocalStaticRTP, audioTrack *webrtc.TrackLocalStaticRTP) {
+	relay.statusMutex.Lock()
+	defer relay.statusMutex.Unlock()
+
+	return relay.localTrackVideo, relay.localTrackAudio
+}
+
+// beginShutdown performs the one-time closed transition, detaches the
+// PeerConnection callbacks and returns the PeerConnection so the caller can
+// close it without holding the relay mutex. It returns nil when the relay was
+// already closed.
+func (relay *WRTC_Relay) beginShutdown() *webrtc.PeerConnection {
+	relay.statusMutex.Lock()
+	defer relay.statusMutex.Unlock()
+
+	if relay.closed {
+		return nil
+	}
+
+	relay.closed = true
+
+	peerConnection := relay.peerConnection
+	relay.peerConnection = nil
+
+	if peerConnection != nil {
+		peerConnection.OnICECandidate(nil)
+		peerConnection.OnConnectionStateChange(nil)
+		peerConnection.OnTrack(nil)
+	}
+
+	return peerConnection
 }
 
 // Called when an offer SDP message is received
 func (relay *WRTC_Relay) onOffer(offerJSON string, hasVideo bool, hasAudio bool) {
 	relay.statusMutex.Lock()
 	defer relay.statusMutex.Unlock()
+
+	// The relay may have been closed by the last viewer leaving or by a
+	// concurrent relay replacement before the OFFER goroutine ran.
+	if relay.closed {
+		return
+	}
 
 	relay.hasVideo = hasVideo
 	relay.hasAudio = hasAudio
@@ -224,32 +273,22 @@ func (relay *WRTC_Relay) sendAnswer(answerJSON string) {
 
 // Called if the peer connection is closed
 func (relay *WRTC_Relay) onClose() {
-	relay.statusMutex.Lock()
-	defer relay.statusMutex.Unlock()
+	peerConnection := relay.beginShutdown()
 
-	if relay.peerConnection != nil {
-		relay.peerConnection.OnICECandidate(nil)
-		relay.peerConnection.OnConnectionStateChange(nil)
-		relay.peerConnection.OnTrack(nil)
-		relay.peerConnection.Close()
+	if peerConnection != nil {
+		_ = peerConnection.Close()
 	}
 
-	relay.peerConnection = nil
-
+	// Deregister from the node outside the relay mutex to avoid lock-order
+	// cycles with the node status lock.
 	relay.node.onRelayClosed(relay)
 }
 
-// Close the relay
+// Close the relay. Idempotent and safe to call concurrently with onClose.
 func (relay *WRTC_Relay) close() {
-	relay.statusMutex.Lock()
-	defer relay.statusMutex.Unlock()
+	peerConnection := relay.beginShutdown()
 
-	if relay.peerConnection != nil {
-		relay.peerConnection.OnICECandidate(nil)
-		relay.peerConnection.OnConnectionStateChange(nil)
-		relay.peerConnection.OnTrack(nil)
-		relay.peerConnection.Close()
+	if peerConnection != nil {
+		_ = peerConnection.Close()
 	}
-
-	relay.peerConnection = nil
 }
