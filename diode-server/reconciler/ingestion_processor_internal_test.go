@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/andybalholm/brotli"
 	"github.com/redis/go-redis/v9"
@@ -166,79 +167,81 @@ func TestHandleStreamMessage(t *testing.T) {
 }
 
 func TestConsumeIngestionStream(t *testing.T) {
-	tests := []struct {
-		name          string
-		groupError    bool
-		expectedError bool
-	}{
-		{
-			name:          "group create error",
-			groupError:    true,
-			expectedError: true,
-		},
-		{
-			name:          "handle stream message error",
-			groupError:    false,
-			expectedError: true,
-		},
-	}
+	t.Run("group create error", func(t *testing.T) {
+		ctx := context.Background()
+		mockRedisClient := new(mr.RedisClient)
+		logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug, AddSource: false}))
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
-			mockRedisClient := new(mr.RedisClient)
-			logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug, AddSource: false}))
+		status := redis.NewStatusCmd(ctx)
+		status.SetErr(errors.New("group create error"))
+		mockRedisClient.On("XGroupCreateMkStream", ctx, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(status)
+		mockMetrics := mr.NewMetrics(t)
 
-			cmdSlice := redis.NewXStreamSliceCmd(ctx)
-			streams := []redis.XStream{
-				{
-					Stream: "test-stream",
-					Messages: []redis.XMessage{
-						{
-							ID: "1",
-							Values: map[string]interface{}{
-								"request":      "invalid-request",
-								"ingestion_ts": "timestamp",
-							},
+		p := &IngestionProcessor{
+			redisStreamClient: mockRedisClient,
+			logger:            logger,
+			Config: Config{
+				AutoApplyChangesets: true,
+			},
+			metrics: mockMetrics,
+		}
+
+		err := p.consumeIngestionStream(ctx, "test-stream", "test-group", "test-consumer")
+		require.Error(t, err)
+
+		mockRedisClient.AssertExpectations(t)
+	})
+
+	// A message that fails handling is retained in the PEL and the loop keeps
+	// consuming instead of exiting; cancellation (Stop) is the clean exit.
+	t.Run("handle error does not kill loop; ctx cancel exits", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mockRedisClient := new(mr.RedisClient)
+		logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+
+		cmdSlice := redis.NewXStreamSliceCmd(ctx)
+		streams := []redis.XStream{
+			{
+				Stream: "test-stream",
+				Messages: []redis.XMessage{
+					{
+						ID: "1",
+						Values: map[string]interface{}{
+							"request":      "invalid-request",
+							"ingestion_ts": "timestamp",
 						},
 					},
 				},
-			}
-			cmdSlice.SetVal(streams)
+			},
+		}
+		cmdSlice.SetVal(streams)
 
-			status := redis.NewStatusCmd(ctx)
-			if tt.groupError {
-				status.SetErr(errors.New("group create error"))
-			} else {
-				mockRedisClient.On("XReadGroup", mock.Anything, mock.Anything).Return(cmdSlice)
-			}
-			mockRedisClient.On("XGroupCreateMkStream", ctx, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(status)
-			mockMetrics := mr.NewMetrics(t)
-			if !tt.groupError {
-				// Only expect metrics if we're actually processing messages (no group error)
-				mockMetrics.On("RecordHandleMessage", mock.Anything, mock.Anything).Return()
-			}
+		status := redis.NewStatusCmd(ctx)
+		mockRedisClient.On("XGroupCreateMkStream", ctx, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(status)
+		mockRedisClient.On("XReadGroup", mock.Anything, mock.Anything).Return(cmdSlice)
+		mockMetrics := mr.NewMetrics(t)
+		mockMetrics.On("RecordHandleMessage", mock.Anything, mock.Anything).Return()
 
-			p := &IngestionProcessor{
-				redisStreamClient: mockRedisClient,
-				logger:            logger,
-				Config: Config{
-					AutoApplyChangesets: true,
-				},
-				metrics: mockMetrics,
-			}
+		p := &IngestionProcessor{
+			redisStreamClient: mockRedisClient,
+			logger:            logger,
+			Config:            Config{},
+			metrics:           mockMetrics,
+		}
 
-			err := p.consumeIngestionStream(ctx, "test-stream", "test-group", "test-consumer")
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			cancel()
+		}()
 
-			if tt.expectedError {
-				require.Error(t, err)
-			} else {
-				require.NoError(t, err)
-			}
+		err := p.consumeIngestionStream(ctx, "test-stream", "test-group", "test-consumer")
+		require.NoError(t, err, "cancellation must exit the loop cleanly")
 
-			mockRedisClient.AssertExpectations(t)
-		})
-	}
+		// The undecodable message must never be acked/deleted by the handler.
+		mockRedisClient.AssertNotCalled(t, "XAck", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		mockRedisClient.AssertNotCalled(t, "XDel", mock.Anything, mock.Anything, mock.Anything)
+	})
 }
 
 func TestHandleStreamMessageLegacyUncompressed(t *testing.T) {
@@ -343,11 +346,12 @@ func TestCompressChangeSet(t *testing.T) {
 	require.Contains(t, decodedOutput.String(), "5663a77e-9bad-4981-afe9-77d8a9f2b8b5")
 }
 
-// A message whose ingestion_logs write fails is acknowledged and never
-// re-read, so it must also be deleted. Left in place it still counts toward
-// XLEN, and once enough accumulate the stream-length backpressure gate closes
-// for good with nothing left to drain.
-func TestHandleStreamMessageDeletesEntryWhenIngestionLogsFail(t *testing.T) {
+// A message whose ingestion_logs batch fails to persist must NOT be acked or
+// deleted: the dedup batch is one rolled-back transaction, so nothing is
+// committed and the entry stays in the consumer PEL for startup/periodic
+// recovery (and a processor restart) to reprocess. The handler returns the
+// error so the loop/logs/Sentry surface it; the loop itself keeps running.
+func TestHandleStreamMessageLeavesEntryUnackedWhenIngestionLogsFail(t *testing.T) {
 	ctx := context.Background()
 	mockRedisStreamClient := new(mr.RedisClient)
 	mockNbClient := new(mnp.NetBoxAPI)
@@ -382,17 +386,16 @@ func TestHandleStreamMessageDeletesEntryWhenIngestionLogsFail(t *testing.T) {
 	mockRepository.On("FindPriorIngestionLogsByEntityHashes", mock.Anything, mock.Anything).Return(map[string]*ops.PriorIngestionLog{}, nil)
 	mockRepository.On("BulkCreateIngestionLogs", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return(nil, errors.New("connection refused"))
-	mockRedisStreamClient.On("XAck", mock.Anything, "test-stream", "test-group", msg.ID).Return(redis.NewIntCmd(ctx))
-	mockRedisStreamClient.On("XDel", mock.Anything, "test-stream", msg.ID).Return(redis.NewIntCmd(ctx))
 	mockMetrics.On("RecordIngestionLogCreate", mock.Anything, false).Return()
 	mockMetrics.On("RecordHandleMessage", mock.Anything, false).Return()
 
-	// The failure is logged and reported, not returned: returning it would
-	// stop the consume loop.
-	require.NoError(t, p.handleStreamMessage(ctx, msg))
+	err = p.handleStreamMessage(ctx, msg)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "persist ingestion logs")
 
-	mockRedisStreamClient.AssertCalled(t, "XAck", mock.Anything, "test-stream", "test-group", msg.ID)
-	mockRedisStreamClient.AssertCalled(t, "XDel", mock.Anything, "test-stream", msg.ID)
+	// The failed entry must remain pending: no ack and no delete.
+	mockRedisStreamClient.AssertNotCalled(t, "XAck", mock.Anything, "test-stream", "test-group", msg.ID)
+	mockRedisStreamClient.AssertNotCalled(t, "XDel", mock.Anything, "test-stream", msg.ID)
 }
 
 // A delete that fails must not be silent: the entry stays in the stream and

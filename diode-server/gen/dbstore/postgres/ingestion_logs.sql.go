@@ -503,6 +503,112 @@ func (q *Queries) FindPriorIngestionLogsByEntityHashes(ctx context.Context, enti
 	return items, nil
 }
 
+const refreshRequeuedIngestionLogs = `-- name: RefreshRequeuedIngestionLogs :many
+UPDATE ingestion_logs il
+SET entity = bulk.entity::jsonb,
+    entity_hash = bulk.entity_hash,
+    object_type = bulk.object_type,
+    request_id = bulk.request_id,
+    ingestion_ts = bulk.ingestion_ts,
+    source_ts = bulk.source_ts,
+    producer_app_name = bulk.producer_app_name,
+    producer_app_version = bulk.producer_app_version,
+    sdk_name = bulk.sdk_name,
+    sdk_version = bulk.sdk_version
+FROM (
+    SELECT unnest($1::int4[])               AS id,
+           unnest($2::text[])         AS entity,
+           unnest($3::text[])     AS entity_hash,
+           unnest($4::text[])      AS object_type,
+           unnest($5::text[])       AS request_id,
+           unnest($6::int8[])     AS ingestion_ts,
+           unnest($7::int8[])        AS source_ts,
+           unnest($8::text[])    AS producer_app_name,
+           unnest($9::text[]) AS producer_app_version,
+           unnest($10::text[])         AS sdk_name,
+           unnest($11::text[])      AS sdk_version
+) bulk
+WHERE il.id = bulk.id
+RETURNING il.id, il.external_id, il.object_type, il.state, il.request_id, il.ingestion_ts, il.source_ts,
+          il.producer_app_name, il.producer_app_version, il.sdk_name, il.sdk_version, il.entity, il.error,
+          il.source_metadata, il.created_at, il.updated_at, il.entity_hash, il.last_seen, il.duplicate_count,
+          il.requeued_from_state
+`
+
+type RefreshRequeuedIngestionLogsParams struct {
+	Ids                 []int32  `json:"ids"`
+	Entities            []string `json:"entities"`
+	EntityHashes        []string `json:"entity_hashes"`
+	ObjectTypes         []string `json:"object_types"`
+	RequestIds          []string `json:"request_ids"`
+	IngestionTss        []int64  `json:"ingestion_tss"`
+	SourceTss           []int64  `json:"source_tss"`
+	ProducerAppNames    []string `json:"producer_app_names"`
+	ProducerAppVersions []string `json:"producer_app_versions"`
+	SdkNames            []string `json:"sdk_names"`
+	SdkVersions         []string `json:"sdk_versions"`
+}
+
+// Overwrite the mutable content of rows that BulkMarkDuplicates transitioned
+// to QUEUED with the newest reported payload. Runs in the same dedup
+// transaction (the caller invokes it on the tx-scoped repository) after the
+// mark/requeue statement, so the state transition and the content refresh
+// commit atomically: a requeued row is never visible to the pollers with the
+// stale entity. @ids and the payload arrays are parallel arrays (ids unique).
+// The full row is returned so callers can build state-consistent protos.
+func (q *Queries) RefreshRequeuedIngestionLogs(ctx context.Context, arg RefreshRequeuedIngestionLogsParams) ([]IngestionLog, error) {
+	rows, err := q.db.Query(ctx, refreshRequeuedIngestionLogs,
+		arg.Ids,
+		arg.Entities,
+		arg.EntityHashes,
+		arg.ObjectTypes,
+		arg.RequestIds,
+		arg.IngestionTss,
+		arg.SourceTss,
+		arg.ProducerAppNames,
+		arg.ProducerAppVersions,
+		arg.SdkNames,
+		arg.SdkVersions,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []IngestionLog
+	for rows.Next() {
+		var i IngestionLog
+		if err := rows.Scan(
+			&i.ID,
+			&i.ExternalID,
+			&i.ObjectType,
+			&i.State,
+			&i.RequestID,
+			&i.IngestionTs,
+			&i.SourceTs,
+			&i.ProducerAppName,
+			&i.ProducerAppVersion,
+			&i.SdkName,
+			&i.SdkVersion,
+			&i.Entity,
+			&i.Error,
+			&i.SourceMetadata,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.EntityHash,
+			&i.LastSeen,
+			&i.DuplicateCount,
+			&i.RequeuedFromState,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const resetApplyingIngestionLogs = `-- name: ResetApplyingIngestionLogs :exec
 UPDATE ingestion_logs
 SET state = 1

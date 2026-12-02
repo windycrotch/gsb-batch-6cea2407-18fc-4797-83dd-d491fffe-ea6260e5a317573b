@@ -300,6 +300,25 @@ func (o *Ops) CreateIngestionLog(ctx context.Context, ingestionLog *reconcilerpb
 			BranchID:     branchIDForResult,
 		}
 		if result.Requeued {
+			// The requeue must drive the next diff against THIS report's
+			// entity/fingerprint, not the stale row content. The real
+			// transaction repository refreshes the row in the same
+			// transaction and returns the updated proto; mock doubles that
+			// lack the capability keep the prior proto with its state flipped.
+			if refresher, ok := repo.(ops.RequeueContentRefresher); ok {
+				refreshed, refreshErr := refresher.RefreshRequeuedLogs(ctx, []ops.RequeueContent{{
+					ID:             *existingID,
+					Log:            ingestionLog,
+					SourceMetadata: sourceMetadata,
+					EntityHash:     entityHash,
+				}})
+				if refreshErr != nil {
+					return fmt.Errorf("failed to refresh requeued ingestion log content: %w", refreshErr)
+				}
+				if updated := refreshed[*existingID]; updated != nil {
+					result.IngestionLog = updated
+				}
+			}
 			result.IngestionLog.State = reconcilerpb.State_QUEUED
 		}
 		return nil
@@ -351,11 +370,27 @@ func (o *Ops) BulkCreateIngestionLogs(ctx context.Context, ingestionLogs []*reco
 		inBatchDups := make(map[int]int)        // original index -> first occurrence's original index
 		increments := make(map[int32]int32)     // ingestion log ID -> duplicate observations in this batch
 		inBatchExtras := make(map[string]int32) // hash -> in-batch copies collapsed into the new row
+		// refreshPayloads holds the newest report payload per prior row that a
+		// duplicate hit resolved to. Only the first in-batch occurrence of a
+		// given prior ID is needed; all copies share the dedup fingerprint.
+		refreshPayloads := make(map[int32]ops.RequeueContent)
 
 		for i, log := range ingestionLogs {
 			hash := entityHashes[i]
 			if prior, found := priors[hash]; found {
 				increments[prior.ID]++
+				if _, exists := refreshPayloads[prior.ID]; !exists {
+					var sm []byte
+					if i < len(sourceMetadata) {
+						sm = sourceMetadata[i]
+					}
+					refreshPayloads[prior.ID] = ops.RequeueContent{
+						ID:             prior.ID,
+						Log:            log,
+						SourceMetadata: sm,
+						EntityHash:     hash,
+					}
+				}
 				results[i] = &ops.CreateIngestionLogResult{
 					ID:           prior.ID,
 					IngestionLog: prior.IngestionLog,
@@ -427,13 +462,45 @@ func (o *Ops) BulkCreateIngestionLogs(ctx context.Context, ingestionLogs []*reco
 			if err != nil {
 				return fmt.Errorf("failed to bulk mark duplicates: %w", err)
 			}
-			// Results with the same entity hash share one prior *IngestionLog;
-			// writing the same QUEUED value into it repeatedly is idempotent.
-			for _, res := range results {
-				if res != nil && res.WasDuplicate && requeued[res.ID] {
-					res.Requeued = true
-					res.IngestionLog.State = reconcilerpb.State_QUEUED
+
+			// Rows the mark statement transitioned to QUEUED must carry the
+			// current report's entity/fingerprint so the subsequent diff is
+			// based on new content rather than the stale row. The refresh runs
+			// on the same tx-scoped repository, so the state transition and
+			// the content overwrite commit together (an error rolls the whole
+			// dedup transaction back, leaving no half-updated row).
+			var refreshItems []ops.RequeueContent
+			for id, isRequeued := range requeued {
+				if !isRequeued {
+					continue
 				}
+				if item, ok := refreshPayloads[id]; ok {
+					refreshItems = append(refreshItems, item)
+				}
+			}
+			refreshedLogs := make(map[int32]*reconcilerpb.IngestionLog)
+			if len(refreshItems) > 0 {
+				if refresher, ok := repo.(ops.RequeueContentRefresher); ok {
+					refreshedLogs, err = refresher.RefreshRequeuedLogs(ctx, refreshItems)
+					if err != nil {
+						return fmt.Errorf("failed to refresh requeued ingestion logs: %w", err)
+					}
+				}
+			}
+
+			// Results with the same entity hash share one prior row/proto.
+			// Assign the refreshed proto (when the repository returned one)
+			// and normalize the state to QUEUED so WasDuplicate, Requeued and
+			// the returned log state are always self-consistent.
+			for _, res := range results {
+				if res == nil || !res.WasDuplicate || !requeued[res.ID] {
+					continue
+				}
+				res.Requeued = true
+				if updated := refreshedLogs[res.ID]; updated != nil {
+					res.IngestionLog = updated
+				}
+				res.IngestionLog.State = reconcilerpb.State_QUEUED
 			}
 		}
 		return nil

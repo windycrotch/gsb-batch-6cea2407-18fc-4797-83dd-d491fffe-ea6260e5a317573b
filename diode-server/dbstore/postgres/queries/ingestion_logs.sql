@@ -113,6 +113,44 @@ JOIN (
 WHERE il.id = locked.id
 RETURNING il.id, (locked.prev_state IN (3, 4, 5))::bool AS requeued;
 
+-- name: RefreshRequeuedIngestionLogs :many
+-- Overwrite the mutable content of rows that BulkMarkDuplicates transitioned
+-- to QUEUED with the newest reported payload. Runs in the same dedup
+-- transaction (the caller invokes it on the tx-scoped repository) after the
+-- mark/requeue statement, so the state transition and the content refresh
+-- commit atomically: a requeued row is never visible to the pollers with the
+-- stale entity. @ids and the payload arrays are parallel arrays (ids unique).
+-- The full row is returned so callers can build state-consistent protos.
+UPDATE ingestion_logs il
+SET entity = bulk.entity::jsonb,
+    entity_hash = bulk.entity_hash,
+    object_type = bulk.object_type,
+    request_id = bulk.request_id,
+    ingestion_ts = bulk.ingestion_ts,
+    source_ts = bulk.source_ts,
+    producer_app_name = bulk.producer_app_name,
+    producer_app_version = bulk.producer_app_version,
+    sdk_name = bulk.sdk_name,
+    sdk_version = bulk.sdk_version
+FROM (
+    SELECT unnest(@ids::int4[])               AS id,
+           unnest(@entities::text[])         AS entity,
+           unnest(@entity_hashes::text[])     AS entity_hash,
+           unnest(@object_types::text[])      AS object_type,
+           unnest(@request_ids::text[])       AS request_id,
+           unnest(@ingestion_tss::int8[])     AS ingestion_ts,
+           unnest(@source_tss::int8[])        AS source_ts,
+           unnest(@producer_app_names::text[])    AS producer_app_name,
+           unnest(@producer_app_versions::text[]) AS producer_app_version,
+           unnest(@sdk_names::text[])         AS sdk_name,
+           unnest(@sdk_versions::text[])      AS sdk_version
+) bulk
+WHERE il.id = bulk.id
+RETURNING il.id, il.external_id, il.object_type, il.state, il.request_id, il.ingestion_ts, il.source_ts,
+          il.producer_app_name, il.producer_app_version, il.sdk_name, il.sdk_version, il.entity, il.error,
+          il.source_metadata, il.created_at, il.updated_at, il.entity_hash, il.last_seen, il.duplicate_count,
+          il.requeued_from_state;
+
 -- name: AcquireEntityHashLocks :exec
 -- Take transaction-scoped advisory locks on each entity hash, in sorted order
 -- to avoid lock-order deadlocks between concurrent dedup transactions. Held

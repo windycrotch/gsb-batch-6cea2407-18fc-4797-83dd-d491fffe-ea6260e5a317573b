@@ -6,6 +6,30 @@ import (
 	"github.com/netboxlabs/diode/diode-server/gen/diode/v1/reconcilerpb"
 )
 
+// RequeueContent carries the newest reported payload that must overwrite a
+// requeued prior ingestion log's mutable content. The matched row was found
+// by the entity fingerprint (which already includes metadata.source_match),
+// but the new report may carry fresher entity fields, attribution and
+// timestamps; leaving the old row in place makes the downstream differ plan
+// against stale content.
+type RequeueContent struct {
+	ID             int32
+	Log            *reconcilerpb.IngestionLog
+	SourceMetadata []byte
+	EntityHash     string
+}
+
+// RequeueContentRefresher is an optional capability of a DedupRepository.
+// The real Postgres transaction repository implements it: inside the dedup
+// transaction, after BulkMarkDuplicates has decided which prior rows
+// transitioned to QUEUED, RefreshRequeuedLogs atomically replaces those
+// rows' content columns with the current report and returns the refreshed
+// rows as protos keyed by row ID. Test doubles that do not implement it keep
+// the prior protos, which is sufficient for orchestration-level mocks.
+type RequeueContentRefresher interface {
+	RefreshRequeuedLogs(ctx context.Context, items []RequeueContent) (map[int32]*reconcilerpb.IngestionLog, error)
+}
+
 // DedupRepository is the repository surface available inside a dedup
 // transaction (see reconciler.Repository.WithDedupLocks): finding prior
 // ingestion logs by entity hash, inserting new ones, and incrementing
