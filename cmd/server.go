@@ -115,20 +115,26 @@ func runServer(cmd *cobra.Command, args []string) error {
 		fsyncPolicy = store.FsyncEverySec
 	}
 
-	// Load data from disk if enabled
-	if viper.GetBool("rdb-enabled") {
-		if err := s.LoadRDB(viper.GetString("rdb-path")); err != nil {
-			slog.Warn("failed to load RDB", "error", err, "path", viper.GetString("rdb-path"))
-		}
+	// Recover persistence state: RDB snapshot first, then tolerant AOF
+	// replay, then attach the new AOF writer. The recovery barrier makes
+	// any writes arriving during this window wait until replay completes.
+	rdbPath := viper.GetString("rdb-path")
+	aofPath := viper.GetString("aof-path")
+	recoveryReport, err := s.RecoverPersistence(
+		rdbPath,
+		aofPath,
+		viper.GetBool("rdb-enabled"),
+		viper.GetBool("aof-enabled"),
+		fsyncPolicy,
+	)
+	if err != nil {
+		slog.Warn("persistence recovery reported an error", "error", err)
 	}
-
-	if viper.GetBool("aof-enabled") {
-		if err := s.LoadAOF(viper.GetString("aof-path")); err != nil {
-			slog.Warn("failed to load AOF", "error", err, "path", viper.GetString("aof-path"))
-		}
-		if err := s.EnableAOF(viper.GetString("aof-path"), fsyncPolicy); err != nil {
-			slog.Warn("failed to enable AOF", "error", err, "path", viper.GetString("aof-path"))
-		}
+	if recoveryReport != nil && recoveryReport.AOF != nil && recoveryReport.AOF.Corrupt {
+		slog.Warn("AOF tail corruption was skipped during recovery; damaged positions reported",
+			"path", aofPath,
+			"skipped_entries", recoveryReport.AOF.SkippedEntries,
+			"offsets", recoveryReport.AOF.SkippedOffsets)
 	}
 
 	// Start TCP server
@@ -173,14 +179,18 @@ func runServer(cmd *cobra.Command, args []string) error {
 		slog.Warn("http server shutdown error", "error", err)
 	}
 
-	s.Stop()
-
-	// Save data to disk if enabled
+	// Save the RDB snapshot while the AOF writer is still attached. SaveRDB
+	// records an RDB-base marker in the AOF so the next recovery can treat the
+	// snapshot as the baseline and replay only the incremental tail.
 	if viper.GetBool("rdb-enabled") {
-		if err := s.SaveRDB(viper.GetString("rdb-path")); err != nil {
-			slog.Warn("failed to save RDB", "error", err, "path", viper.GetString("rdb-path"))
+		if err := s.SaveRDB(rdbPath); err != nil {
+			slog.Warn("failed to save RDB", "error", err, "path", rdbPath)
 		}
 	}
+
+	// Stop the store last: this signals background goroutines and closes the
+	// AOF writer after the final snapshot/marker have been persisted.
+	s.Stop()
 
 	return nil
 }

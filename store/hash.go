@@ -22,6 +22,8 @@ func NewHash() *Hash {
 // exist, a new hash is created. It returns true if the field was newly created.
 // It is safe for concurrent use by multiple goroutines.
 func (s *Store) HSet(key, field, value string) (bool, error) {
+	s.recoveryWait()
+
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
@@ -88,6 +90,8 @@ func (s *Store) HGet(key, field string) (string, error) {
 // the number of fields removed. It is safe for concurrent use by multiple
 // goroutines.
 func (s *Store) HDel(key string, fields ...string) (int, error) {
+	s.recoveryWait()
+
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()

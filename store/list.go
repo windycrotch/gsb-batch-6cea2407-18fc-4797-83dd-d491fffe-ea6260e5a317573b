@@ -67,6 +67,8 @@ func clamp(index, length int) int {
 // does not exist, a new list is created. It returns the length of the list
 // after the push. It is safe for concurrent use by multiple goroutines.
 func (s *Store) LPush(key string, values ...string) (int, error) {
+	s.recoveryWait()
+
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
@@ -109,6 +111,8 @@ func (s *Store) LPush(key string, values ...string) (int, error) {
 // does not exist, a new list is created. It returns the length of the list
 // after the push. It is safe for concurrent use by multiple goroutines.
 func (s *Store) RPush(key string, values ...string) (int, error) {
+	s.recoveryWait()
+
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
@@ -146,6 +150,8 @@ func (s *Store) RPush(key string, values ...string) (int, error) {
 // if the key does not exist or the list is empty.
 // It is safe for concurrent use by multiple goroutines.
 func (s *Store) LPop(key string) (string, error) {
+	s.recoveryWait()
+
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
@@ -185,6 +191,8 @@ func (s *Store) LPop(key string) (string, error) {
 // if the key does not exist or the list is empty.
 // It is safe for concurrent use by multiple goroutines.
 func (s *Store) RPop(key string) (string, error) {
+	s.recoveryWait()
+
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
@@ -323,6 +331,8 @@ func (s *Store) LIndex(key string, index int) (string, error) {
 // deleted. Negative indices count from the end of the list.
 // It is safe for concurrent use by multiple goroutines.
 func (s *Store) LTrim(key string, start, stop int) error {
+	s.recoveryWait()
+
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()

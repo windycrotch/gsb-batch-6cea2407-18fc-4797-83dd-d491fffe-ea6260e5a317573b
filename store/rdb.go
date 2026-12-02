@@ -21,6 +21,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strconv"
 	"time"
 )
 
@@ -34,9 +35,10 @@ type rdbEntry struct {
 }
 
 // SaveRDB writes the current store state to an RDB file using a custom binary
-// format (see package docs). It iterates over shards progressively, acquiring
-// a read lock on one shard at a time to avoid blocking writers across the
-// entire store. Expired entries are skipped.
+// format (see package docs). The snapshot, encoding, fsync and the AOF
+// boundary marker are taken under the global shard barrier (LockAll), so the
+// RDB and the marker position form one consistent recovery boundary even when
+// a background BGSAVE overlaps live writes. Expired entries are skipped.
 func (s *Store) SaveRDB(filename string) error {
 	file, err := os.Create(filename)
 	if err != nil {
@@ -52,30 +54,44 @@ func (s *Store) SaveRDB(filename string) error {
 		return fmt.Errorf("failed to write RDB version: %w", err)
 	}
 
-	// Progressive shard-by-shard snapshot
+	// Global barrier: no mutator can be inside a shard critical section while
+	// the snapshot is collected/encoded, and the AOF marker appended below is
+	// therefore ordered after every command covered by this RDB.
+	s.LockAll()
+	defer s.UnlockAll()
+
 	var allEntries []rdbEntry
 	for i := 0; i < NumShards; i++ {
 		shard := s.shards[i]
-		shard.mu.RLock()
-		entries := make([]rdbEntry, 0, len(shard.data))
 		for key, entry := range shard.data {
 			if isExpired(entry.ExpiresAt) {
 				continue
 			}
-			entries = append(entries, rdbEntry{key: key, entry: entry})
+			allEntries = append(allEntries, rdbEntry{key: key, entry: entry})
 		}
-		shard.mu.RUnlock()
-		allEntries = append(allEntries, entries...)
 	}
 
-	// Encode all entries
+	// Encode all entries while the barrier is held so entry values/expiries
+	// cannot be mutated concurrently.
 	for _, e := range allEntries {
 		if err := writeEntry(file, e.key, e.entry); err != nil {
 			return fmt.Errorf("failed to write RDB entry: %w", err)
 		}
 	}
 
+	// Durably persist the snapshot before recording the AOF boundary marker.
+	if err := file.Sync(); err != nil {
+		return fmt.Errorf("failed to sync RDB file: %w", err)
+	}
+
 	slog.Info("rdb snapshot saved", "keys", len(allEntries), "path", filename, "component", "rdb")
+
+	// Record the snapshot boundary in the AOF (when one is attached). Recovery
+	// then treats AOF entries at or before this marker as already covered by
+	// the RDB and replays only the later incremental entries. The marker is a
+	// normal RESP array and is ignored by older replay switches.
+	s.logAOF([]string{aofRDBBaseMarker, filename, strconv.FormatInt(time.Now().UnixNano(), 10)})
+
 	return nil
 }
 
@@ -185,23 +201,35 @@ func serializeHash(h *Hash) ([]byte, error) {
 // header and version byte. It clears all existing data before loading and
 // skips any entries that have already expired. Each entry is inserted into
 // its target shard under the shard's write lock.
+//
+// The load runs inside the recovery barrier so concurrent writes block until
+// the snapshot has been installed.
 func (s *Store) LoadRDB(filename string) error {
+	s.recovery.Begin()
+	defer s.recovery.End()
+	_, err := s.loadRDBFile(filename)
+	return err
+}
+
+// loadRDBFile is the barrier-free RDB loader used by RecoverPersistence,
+// which holds the outer recovery epoch across RDB and AOF loading.
+func (s *Store) loadRDBFile(filename string) (int, error) {
 	file, err := os.Open(filename)
 	if err != nil {
-		return fmt.Errorf("failed to open RDB file: %w", err)
+		return 0, fmt.Errorf("failed to open RDB file: %w", err)
 	}
 	defer file.Close()
 
 	// Read header
 	header := make([]byte, 6)
 	if _, err := io.ReadFull(file, header); err != nil {
-		return fmt.Errorf("failed to read RDB header: %w", err)
+		return 0, fmt.Errorf("failed to read RDB header: %w", err)
 	}
 	if string(header[:5]) != rdbMagic {
-		return fmt.Errorf("invalid RDB magic: %s", string(header[:5]))
+		return 0, fmt.Errorf("invalid RDB magic: %s", string(header[:5]))
 	}
 	if header[5] != rdbVersion {
-		return fmt.Errorf("unsupported RDB version: %d", header[5])
+		return 0, fmt.Errorf("unsupported RDB version: %d", header[5])
 	}
 
 	// Clear current data in all shards
@@ -221,7 +249,7 @@ func (s *Store) LoadRDB(filename string) error {
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return fmt.Errorf("failed to read RDB entry: %w", err)
+			return keyCount, fmt.Errorf("failed to read RDB entry: %w", err)
 		}
 		if entry == nil {
 			break
@@ -239,7 +267,7 @@ func (s *Store) LoadRDB(filename string) error {
 	}
 
 	slog.Info("rdb file loaded", "keys", keyCount, "path", filename, "component", "rdb")
-	return nil
+	return keyCount, nil
 }
 
 func readEntry(file *os.File) (string, *Entry, error) {
