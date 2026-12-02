@@ -169,9 +169,18 @@ func handler(ctx context.Context, b *bot.Bot, update *models.Update) {
 }
 ```
 
-A handler can reply only once per update, and only before it returns.
-Otherwise, `bot.WebhookReply` returns an error wrapping
-`bot.ErrorWebhookReplyUnavailable`.
+A handler can call `bot.WebhookReply` more than once for the same update. Each
+successful call appends one ordered method section to the same multipart
+response body (the `method` field followed by that call's parameters), and the
+response is still a single `200 OK`; for example you can answer a callback
+query and then edit the message in one webhook response. Calls from multiple
+goroutines are serialized, so every successful call occupies exactly one
+section and a call that fails while building its section adds nothing. A
+call made after the handler returned, after the request context was canceled,
+or after the response started being written is rejected with an error wrapping
+`bot.ErrorWebhookReplyUnavailable` and does not change the response. If the
+handler panics, the panic is recovered and the sections appended before the
+panic are still written with a `200 OK` response.
 
 [Demo in examples](examples/inline_mode_webhook_reply/main.go)
 
