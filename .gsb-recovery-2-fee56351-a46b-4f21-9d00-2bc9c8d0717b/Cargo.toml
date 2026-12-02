@@ -1,0 +1,6 @@
+[workspace]
+members = ["packages/crabxl-bindings"]
+resolver = "3"
+
+[profile.release]
+lto = "thin"

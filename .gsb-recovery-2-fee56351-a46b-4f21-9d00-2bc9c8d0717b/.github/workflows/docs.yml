@@ -1,0 +1,30 @@
+name: Documentation
+
+on:
+  push:
+    branches: [main]
+    paths: [docs/**]
+  pull_request:
+    paths: [docs/**]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: crabxl/crabxl-docs/.github/workflows/check-docs.yml@main
+
+  rebuild-site:
+    needs: check
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Start a rebuild of the documentation site
+        env:
+          HOOK: ${{ secrets.DOCS_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$HOOK" ]; then
+            echo "::notice::DOCS_DEPLOY_HOOK is not set. The daily rebuild includes this change."
+            exit 0
+          fi
+          curl -fsS -X POST "$HOOK"

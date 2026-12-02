@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "repository": "crabxl/crabxl-python",
+  "sourceName": ".gsb-recovery-2-fee56351-a46b-4f21-9d00-2bc9c8d0717b",
+  "stagingName": ".gsb-recovery-2-fee56351-a46b-4f21-9d00-2bc9c8d0717b.import-fd3467da-1085-4484-9f74-9df823bcc587",
+  "upstreamSha": "22a1f702e36fca0b5ce580f8569727af23f7c6be",
+  "treeSha256": "dcdf5efd01e7a1622acc872beaa1c43210e15c1323cbccc6dd531ed61bb248e3",
+  "completedAt": "2026-12-02T10:18:42.676Z"
+}

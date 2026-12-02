@@ -1,0 +1,46 @@
+name: Bug report
+description: CrabXL gives an incorrect result, an error or a crash.
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: CrabXL versions
+      description: Run `pip show crabxl crabxl-openpyxl crabxl-bindings` and give the versions.
+      placeholder: 0.6.0
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Python version and platform
+      placeholder: CPython 3.13, Linux x86_64
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What did CrabXL do? Include the full traceback.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+      description: What did you expect? If openpyxl gives a different result, tell us.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Give the smallest code that shows the problem.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: file
+    attributes:
+      label: Input file
+      description: Attach the smallest .xlsx file that shows the problem. Remove confidential data first.

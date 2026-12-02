@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "repository": "qf-studio/auth-service",
+  "sourceName": ".gsb-recovery-8-0f0811a9-d23d-4973-813c-35448d92cd4a",
+  "stagingName": ".gsb-recovery-8-0f0811a9-d23d-4973-813c-35448d92cd4a.import-aa1a19a6-1eef-4b10-b4f0-4504ef54ada5",
+  "upstreamSha": "577cd45d2ed6a9d4af17846ccbf21939df866525",
+  "treeSha256": "583a5ab419683f606a59a90dbe52bae8de58de70c5b6a86a2ab6c5154c84cec1",
+  "completedAt": "2026-12-02T10:27:58.922Z"
+}

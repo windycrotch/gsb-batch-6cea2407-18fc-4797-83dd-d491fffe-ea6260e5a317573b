@@ -1,0 +1,15 @@
+/target/
+# Local overrides, such as a path to a core checkout.
+/.cargo/
+/dist/
+/.venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Native extension built by maturin develop or an editable install
+packages/crabxl-bindings/python/crabxl_bindings/*.so
+packages/crabxl-bindings/python/crabxl_bindings/*.pyd
+packages/crabxl-bindings/python/crabxl_bindings/*.pdb

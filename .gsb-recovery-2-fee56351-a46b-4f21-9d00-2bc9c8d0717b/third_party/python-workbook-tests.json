@@ -1,0 +1,37 @@
+{
+  "project": "openpyxl",
+  "version": "3.1.5",
+  "repository": "https://foss.heptapod.net/openpyxl/openpyxl",
+  "revision": "13627b03ca25a1a98becf40e533b955615b13429",
+  "source": "openpyxl/workbook/tests/test_workbook.py",
+  "destination": "tests/adapter/test_upstream_workbook.py",
+  "license": "MIT",
+  "notice": "Copyright (c) 2010-2024 openpyxl",
+  "license_file": "third_party/licenses/openpyxl-MIT.txt",
+  "selected_methods": [
+    "test_get_active_sheet",
+    "test_set_active_by_sheet",
+    "test_set_active_by_index",
+    "test_set_invalid_sheet_by_name",
+    "test_set_invalid_child_as_active",
+    "test_create_sheet",
+    "test_create_sheet_with_name",
+    "test_remove_sheet",
+    "test_move_sheet",
+    "test_getitem",
+    "test_del_worksheet",
+    "test_contains",
+    "test_iter",
+    "test_index",
+    "test_get_sheet_names",
+    "test_worksheet_copy",
+    "test_worksheet_copy_name"
+  ],
+  "changes": [
+    "Imports and Workbook fixture target crabxl",
+    "Original selected bodies, decorators, parameters and assertions are unchanged",
+    "The source defines test_move_sheet twice; the final definition is selected, matching Python module execution",
+    "Feature-dependent tests remain staged; this does not claim complete upstream workbook coverage"
+  ],
+  "source_sha256": "f86367d0d170e2270244e4dacac2c0cd8fd2c793eb5069f5831e50267472567a"
+}
