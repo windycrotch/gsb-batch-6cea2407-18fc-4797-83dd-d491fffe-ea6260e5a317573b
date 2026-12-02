@@ -1,0 +1,70 @@
+## Common Config ##
+
+# Supported: MySQL 8.0.13+ or MariaDB 10.2.7+
+# Recommended: MariaDB LTS
+database: # database
+  host: localhost # database host [DATABASE__HOST]
+  port: 3306 # database port [DATABASE__PORT]
+  user: root # database user [DATABASE__USER]
+  password: root # database password [DATABASE__PASSWORD]
+  database: sms # database name [DATABASE__DATABASE]
+  timezone: UTC # database timezone (important for message TTL calculation) [DATABASE__TIMEZONE]
+  debug: false # database debug mode [DATABASE__DEBUG]
+  max_open_conns: 4 # database max open connections (default: 4 * CPU) [DATABASE__MAX_OPEN_CONNS]
+  max_idle_conns: 2 # database max idle connections (default: 2 * CPU) [DATABASE__MAX_IDLE_CONNS]
+
+## Server Config ##
+
+gateway: # gateway config
+  mode: private # gateway mode (public - allow anonymous device registration, private - protected registration) [GATEWAY__MODE]
+  private_token: 123456789 # access token for device registration in private mode [GATEWAY__PRIVATE_TOKEN]
+  upstream_url: https://api.sms-gate.app/upstream/v1 # upstream server URL for private-mode push notifications [GATEWAY__UPSTREAM_URL]
+http: # http server config
+  listen: 127.0.0.1:3000 # listen address [HTTP__LISTEN]
+  proxies:
+    - "127.0.0.1" # proxy address [HTTP__PROXIES]
+  api:
+    host: # public API host [HTTP__API__HOST]
+    path: /api # public API path [HTTP__API__PATH]
+  openapi:
+    enabled: false # openapi enabled [HTTP__OPENAPI__ENABLED]
+fcm: # firebase cloud messaging config
+  credentials_json: "{}" # firebase credentials json (for public mode only) [FCM__CREDENTIALS_JSON]
+  timeout_seconds: 1 # push notification send timeout [FCM__TIMEOUT_SECONDS]
+  debounce_seconds: 5 # push notification debounce (>= 5s) [FCM__DEBOUNCE_SECONDS]
+sse:
+  keep_alive_period_seconds: 15 # SSE keep alive period in seconds [SSE__KEEP_ALIVE_PERIOD_SECONDS]
+messages:
+  cache_ttl_seconds: 300 # message cache TTL in seconds [MESSAGES__CACHE_TTL_SECONDS]
+  hashing_interval_seconds: 60 # real-time message hashing interval in seconds [MESSAGES__HASHING_INTERVAL_SECONDS]
+  list_count_cache_ttl_seconds: 5 # message list total cache TTL in seconds, 0 disables storing them [MESSAGES__LIST_COUNT_CACHE_TTL_SECONDS]
+cache: # cache config
+  url: memory:// # cache url (memory:// or redis://) [CACHE__URL]
+  sweep_interval: 1m # cache sweep interval [CACHE__SWEEP_INTERVAL]
+pubsub: # pubsub config
+  url: memory:// # pubsub url (memory:// or redis://) [PUBSUB__URL]
+jwt:
+  secret: # jwt secret (leave empty to disable JWT functionality) [JWT__SECRET]
+  access_ttl: 15m # access token ttl [JWT__ACCESS_TTL]
+  refresh_ttl: 720h # refresh token ttl [JWT__REFRESH_TTL]
+  issuer: # jwt issuer [JWT__ISSUER]
+otp: # otp config
+  enabled: true # enable one-time code authentication for device registration [OTP__ENABLED]
+  length: 6 # otp code length (min 6) [OTP__LENGTH]
+  ttl: 60 # otp ttl in seconds [OTP__TTL]
+  retries: 3 # otp generation retries (collision handling) [OTP__RETRIES]
+
+## Worker Config ##
+
+tasks: # tasks config
+  messages_hashing:
+    interval: 168h # task execution interval [TASKS__MESSAGES_HASHING__INTERVAL]
+  messages_cleanup:
+    interval: 24h # task execution interval [TASKS__MESSAGES_CLEANUP__INTERVAL]
+    max_age: 720h # messages max age [TASKS__MESSAGES_CLEANUP__MAX_AGE]
+  devices_cleanup:
+    interval: 24h # task execution interval [TASKS__DEVICES_CLEANUP__INTERVAL]
+    max_age: 8760h # inactive devices max age [TASKS__DEVICES_CLEANUP__MAX_AGE]
+  tokens_cleanup:
+    interval: 24h # task execution interval [TASKS__TOKENS_CLEANUP__INTERVAL]
+    max_age: 1h # grace period past expiration before deletion [TASKS__TOKENS_CLEANUP__MAX_AGE]
