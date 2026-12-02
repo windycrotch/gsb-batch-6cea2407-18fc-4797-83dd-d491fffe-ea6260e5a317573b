@@ -56,6 +56,19 @@ type Pipeline[T any, U any] struct {
 	cancelFunc context.CancelFunc
 	errorChan  chan error
 	wg         *sync.WaitGroup
+
+	// closeOnce makes Close's cancellation idempotent even when Close is
+	// invoked repeatedly or concurrently (context.CancelFunc is itself
+	// idempotent; the Once also documents the single shutdown trigger).
+	closeOnce sync.Once
+
+	// sinkMu guards sinkDone. sinkDone is created when Sink is invoked and
+	// closed when the terminal Sinker.Sink call returns. It allows Close and
+	// Wait to await an in-flight Sink invocation — the common usage is
+	// `go p.Sink(sinker)` while Close is called from another goroutine —
+	// without a WaitGroup Add/Wait race around the optional sink stage.
+	sinkMu   sync.Mutex
+	sinkDone chan struct{}
 }
 
 // New constructs a new Pipeline of a given type by passing in a datastreams.Sourcer.
@@ -82,10 +95,22 @@ func New[T any, U any](
 	}
 }
 
-// Close gracefully closes a Pipeline by canceling its internal context.
-// This signals all data streams to terminate reading or writing to channels.
+// Close gracefully shuts down a Pipeline by canceling its internal context
+// and then waiting for shutdown to complete.
+//
+// Close is safe to call repeatedly and concurrently: cancellation is
+// idempotent and the wait is re-entrant. When Close returns, every goroutine
+// attached to the pipeline's WaitGroup has exited (and the output channels
+// they own have been closed), and — if Sink was called — the terminal
+// Sinker has finished its own shutdown, including any final batch flush and
+// error reporting. The caller may therefore drain Errors() afterwards
+// without racing any pipeline goroutine.
+//
+// Note that the error channel is user-provided (and may be shared between
+// pipelines or collections); Close never closes it.
 func (p *Pipeline[T, U]) Close() {
-	p.cancelFunc()
+	p.closeOnce.Do(p.cancelFunc)
+	p.Wait()
 }
 
 // Errors returns the error channel of the Pipeline.
@@ -157,12 +182,22 @@ func (p *Pipeline[T, U]) Start(streamFunc StreamFunc[T, U]) *Pipeline[T, U] {
 // Sink consumes the pipeline's sink DataStream using a specified datastreams.Sinker.
 // Typically used to push output to a custom location or channel.
 //
+// Sink blocks until the sinker's Sink method returns; for BatchSinker this
+// includes the final exactly-once tail flush. When Sink is run in its own
+// goroutine, Pipeline.Close and Pipeline.Wait also wait for this call to
+// complete, giving the caller a single awaitable shutdown boundary.
+//
 // Parameters:
 //   - sinker: A Sinker that will receive data of type U.
 //
 // Returns:
 //   - An error if the sink fails; otherwise nil.
 func (p *Pipeline[T, U]) Sink(sinker datastreams.Sinker[U]) error {
+	done := make(chan struct{})
+	p.sinkMu.Lock()
+	p.sinkDone = done
+	p.sinkMu.Unlock()
+	defer close(done)
 	return sinker.Sink(p.ctx, p.sinkDS)
 }
 
@@ -300,15 +335,31 @@ func (p *Pipeline[T, U]) Broadcast(num int, streamFunc StreamFunc[T, U]) Pipelin
 }
 
 // Wait blocks until the pipeline's source has consumed all messages or the context
-// is canceled.
+// is canceled, and until every goroutine managed by p.wg has returned. If
+// Sink was invoked (typically in a separate goroutine for long-running
+// sinks), Wait also blocks until that Sink call has completed its own
+// shutdown and terminal flush.
 //
 // This method helps ensure you process all items before shutting down. Once Wait
-// returns, the Pipeline is effectively drained.
+// returns, the Pipeline is effectively drained and its output channels are closed.
 //
 // Note: Wait does NOT close the error channel. The error channel is user-provided
-// and should be managed by the caller.
+// and should be managed by the caller (it may be shared by several pipelines or
+// Pipelines collections).
 func (p *Pipeline[T, U]) Wait() {
 	p.wg.Wait() // Blocks until all goroutines managed by p.wg have returned
+	p.waitSinkDone()
+}
+
+// waitSinkDone waits for an in-flight Pipeline.Sink invocation to finish.
+// If Sink was never called, there is nothing to wait for.
+func (p *Pipeline[T, U]) waitSinkDone() {
+	p.sinkMu.Lock()
+	done := p.sinkDone
+	p.sinkMu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 // Pipelines represents a collection of Pipeline instances, designed to simplify
@@ -415,19 +466,28 @@ func (p Pipelines[T, U]) Process(
 	return p
 }
 
-// Wait blocks until all pipelines in the collection have finished processing.
-// This is useful for ensuring that all data has been consumed before the
-// application exits.
+// Wait blocks until all pipelines in the collection have finished processing,
+// including their attached stage goroutines and any in-flight Sink calls.
+// This is useful for ensuring that all data has been consumed and terminal
+// flushes have completed before the application exits.
 func (p Pipelines[T, U]) Wait() {
 	for _, pipeline := range p {
 		if pipeline != nil {
-			pipeline.wg.Wait()
+			pipeline.Wait()
 		}
 	}
 }
 
-// Close gracefully shuts down all pipelines in the collection by canceling their
-// underlying contexts.
+// Close gracefully shuts down all pipelines in the collection by canceling
+// their underlying contexts and waiting for each pipeline's stage goroutines
+// and any in-flight Sink call to exit. When Close returns, every pipeline in
+// the collection has reached its shutdown boundary.
+//
+// Close is safe to call repeatedly and concurrently on the same collection;
+// nil entries are skipped. Closing several Pipelines collections
+// concurrently is also safe: each collection only waits on its own pipelines,
+// and shared error channels never block shutdown because sink error delivery
+// is non-blocking with retained, observable failures.
 func (p Pipelines[T, U]) Close() {
 	for _, pipeline := range p {
 		if pipeline != nil {

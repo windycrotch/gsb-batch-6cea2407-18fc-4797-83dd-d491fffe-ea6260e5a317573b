@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"sync"
 	"time"
 
 	"github.com/elastiflow/pipelines"
@@ -28,9 +27,8 @@ func ExampleBatchSinker() {
 	log.Println("Starting complex batch processing example...")
 
 	const (
-		numItemsToProcess = 10_000
-		batchSize         = 1_000
-		numWorkers        = 8 // Number of parallel workers for processing.
+		batchSize  = 1_000
+		numWorkers = 8 // Number of parallel workers for processing.
 	)
 
 	// 1. Setup context and error handling.
@@ -52,9 +50,12 @@ func ExampleBatchSinker() {
 	})
 
 	// 3. Configure the BatchSinker for efficient writes.
-	var wg sync.WaitGroup
+	//
+	// Full batches are flushed asynchronously, but BatchSinker.Sink's
+	// shutdown (upstream channel closed in this example) waits for every
+	// in-flight flush and delivers the remaining sub-batch before returning,
+	// so no external WaitGroup is needed to know the writes are complete.
 	onFlush := func(ctx context.Context, batch []processedItem) error {
-		defer wg.Done()
 		if len(batch) == 0 {
 			return nil
 		}
@@ -64,10 +65,6 @@ func ExampleBatchSinker() {
 		return nil
 	}
 
-	// We must add to the WaitGroup *before* starting the pipeline,
-	// as flush operations run asynchronously.
-	expectedFlushes := (numItemsToProcess + batchSize - 1) / batchSize
-	wg.Add(expectedFlushes)
 	batchSinker := sinks.NewBatchSinker(onFlush, batchSize, errs)
 
 	// 4. Build and run the pipeline with parallel processing.
@@ -93,9 +90,9 @@ func ExampleBatchSinker() {
 		log.Fatalf("Pipeline failed with error: %v", err)
 	}
 
-	// 5. Wait for all asynchronous flush operations to complete.
-	log.Println("Pipeline finished. Waiting for final batches to flush...")
-	wg.Wait()
+	// 5. Sink has returned only after all asynchronous full-batch flushes and
+	// the final sub-batch flush completed.
+	log.Println("Pipeline finished; all batches flushed.")
 
 	log.Println("✅ BatchSinker example finished successfully.")
 }
