@@ -123,6 +123,17 @@ func Register_setting_routes(r *gin.Engine) {
 		Write_data(c, http.StatusOK, "text/html; charset=utf-8", []byte(route.View_setting_backlink_reset_post(Make_route_config(c), Setting_form(c))))
 	})
 
+	r.GET("/setting/session_key", func(c *gin.Context) {
+		Write_data(c, http.StatusOK, "text/html; charset=utf-8", []byte(route.View_setting_session_key(Make_route_config(c))))
+	})
+	r.POST("/setting/session_key", func(c *gin.Context) {
+		Write_data(c, http.StatusOK, "text/html; charset=utf-8", []byte(route.View_setting_session_key_post(Make_route_config(c), Setting_form(c))))
+	})
+	r.POST("/api/v2/setting/session_key/rotate", func(c *gin.Context) {
+		data := route.Api_setting_session_key_rotate(Make_route_config(c), c.PostForm("rotation_id"))
+		c.JSON(http.StatusOK, data)
+	})
+
 	r.GET("/api/v2/setting/:set_name", func(c *gin.Context) {
 		data := route.Api_setting(Make_route_config(c), c.Param("set_name"), "")
 		c.JSON(http.StatusOK, data)

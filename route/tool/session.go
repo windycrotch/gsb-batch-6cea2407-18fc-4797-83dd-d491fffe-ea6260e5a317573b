@@ -1,36 +1,28 @@
 package tool
 
 import (
-	"crypto/sha256"
-	"crypto/sha512"
 	"net/http"
-	"os"
 	"strings"
 
 	"github.com/gin-contrib/sessions"
-	"github.com/gin-contrib/sessions/memstore"
 	"github.com/gin-gonic/gin"
 )
 
 const session_cookie_name = "opennamu_session"
 
+// Session_middleware 는 요청마다 현재 세션 키 세대를 사용하는 세션 미들웨어를
+// 반환한다. 키는 시작 시 DB(other.session_key) → NAMU_SESSION_KEY env → 랜덤
+// 순으로 해석하고, 관리자 회전(Rotate_active_session_key)이 성공하면 같은
+// manager의 동적 store가 새 키 세대로 교체된다.
+//
+// 기존 호출자(프로덕션 main, 각종 HTTP 테스트)가 매번 이 함수를 호출해 독립적인
+// manager를 받을 수 있도록, 호출 시 새 manager를 만들고 프로세스 활성 슬롯에
+// 등록한다. 프로덕션에서는 main이 한 번만 호출하므로 라우트 API가 그 manager를
+// 회전한다.
 func Session_middleware() gin.HandlerFunc {
-	secret := os.Getenv("NAMU_SESSION_KEY")
-	if secret == "" {
-		db := DB_connect()
-		QueryRow_DB(db, `select data from other where name = "session_key"`, []any{&secret})
-		DB_close(db)
-	}
-	if secret == "" {
-		secret = Get_random_key(128)
-	}
-	auth_key := sha512.Sum512([]byte(secret))
-	encryption_key := sha256.Sum256([]byte("opennamu-session:" + secret))
-
-	store := memstore.NewStore(auth_key[:], encryption_key[:])
-	store.Options(Session_options(false))
-
-	return sessions.Sessions(session_cookie_name, store)
+	manager := New_db_session_key_manager()
+	Set_active_session_key_manager(manager)
+	return manager.Middleware()
 }
 
 func Get_session(c *gin.Context) sessions.Session {
