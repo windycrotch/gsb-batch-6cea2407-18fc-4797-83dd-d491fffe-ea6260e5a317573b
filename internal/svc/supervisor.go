@@ -437,14 +437,12 @@ func (s *Supervisor) stopAllProcesses(wait bool) ([]types.ProcessInfo, error) {
 }
 
 func (s *Supervisor) restartProcess(args *StartProcessArgs) error {
-	if err := s.stopProcess(&StartProcessArgs{
-		Name: args.Name,
-		Wait: true,
-	}); err != nil {
-		return errors.As(err)
+	procs := s.procMgr.FindMatch(args.Name)
+	if len(procs) <= 0 {
+		return errors.New("fail to find process").As(args.Name)
 	}
-	if err := s.startProcess(args); err != nil {
-		return errors.As(err)
+	for _, proc := range procs {
+		proc.Restart(args.Wait)
 	}
 	return nil
 }
@@ -453,8 +451,7 @@ func (s *Supervisor) restartAllProcesses(wait bool) ([]types.ProcessInfo, error)
 	result := []types.ProcessInfo{}
 
 	n := s.procMgr.AsyncForEachProcess(func(proc *process.Process) {
-		proc.Stop(true)
-		proc.Start(wait)
+		proc.Restart(wait)
 	}, finishedProcCh)
 
 	for i := 0; i < n; i++ {
