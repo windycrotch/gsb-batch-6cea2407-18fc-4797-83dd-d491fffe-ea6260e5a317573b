@@ -151,6 +151,9 @@ func (s *Scheduler) Start() {
 func (s *Scheduler) runMigrationWorker() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	// Первый проход — сразу при старте: после рестарта зависшие в running
+	// миграции должны быть восстановлены/завершены без ожидания минуты.
+	s.migrationWorker(s.ctx)
 	for {
 		select {
 		case <-s.ctx.Done():

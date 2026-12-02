@@ -30,6 +30,17 @@ func NewConfiguredStorageFactory(internal Storage, configs interface {
 // SetCache enables Redis caching for resolved storage config (without ciphertext).
 func (f *StorageFactory) SetCache(cache ReservationCache) { f.cache = cache }
 
+// InvalidateConfigCache drops the cached non-secret config for a user so the
+// next Resolve reloads the active backend type from the database. Called after
+// a migration cutover or a config change; otherwise the 5-minute cache could
+// keep routing uploads to the previous (already emptied) backend.
+func (f *StorageFactory) InvalidateConfigCache(ctx context.Context, userID uint64) error {
+	if f == nil || f.cache == nil || userID == 0 {
+		return nil
+	}
+	return f.cache.Del(ctx, fmt.Sprintf(configCacheKeyFmt, userID))
+}
+
 // OnStorageLocked sets a callback invoked when the user MasterKey is unavailable.
 func (f *StorageFactory) OnStorageLocked(fn func(uint64)) { f.onLocked = fn }
 

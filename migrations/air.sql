@@ -1163,12 +1163,18 @@ CREATE TABLE IF NOT EXISTS `storage_migrations` (
   `source_type` enum('internal_minio','external_s3') NOT NULL,
   `target_type` enum('internal_minio','external_s3') NOT NULL,
   `state` enum('pending','running','failed','completed','cancelled') NOT NULL DEFAULT 'pending',
+  `cancel_requested` tinyint(1) NOT NULL DEFAULT 0 COMMENT 'Долговечный флаг запроса отмены (переживает рестарт)',
+  `worker_id` varchar(64) DEFAULT NULL COMMENT 'ID процесса/вора, владеющего job',
+  `heartbeat_at` datetime(3) DEFAULT NULL COMMENT 'Последний heartbeat worker для recovery',
   `manifest` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL CHECK (json_valid(`manifest`)),
+  `quota_bytes` bigint(20) unsigned NOT NULL DEFAULT 0 COMMENT 'Размер hold квоты этой миграции',
+  `quota_held` tinyint(1) NOT NULL DEFAULT 0 COMMENT '1 пока hold квоты активен (идемпотентный release)',
   `last_error` text DEFAULT NULL,
   `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
   PRIMARY KEY (`id`),
   KEY `idx_storage_migration_user_state` (`user_id`,`state`),
+  KEY `idx_storage_migration_recovery` (`state`,`heartbeat_at`),
   CONSTRAINT `fk_storage_migration_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`Id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 

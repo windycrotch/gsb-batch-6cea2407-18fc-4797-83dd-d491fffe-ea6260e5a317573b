@@ -128,6 +128,15 @@ type StorageServices struct {
 	Sessions     *storage.SessionService
 	Reservations *storageusecase.ReservationService
 	Migrations   *storageusecase.MigrationService
+	// Quota is the shared quota state (MySQL repository in production). It
+	// lets the quota handler and the migration lifecycle share one ledger in
+	// tests without constructing the concrete *db.DB.
+	Quota StorageQuotaReader
+}
+
+// StorageQuotaReader is the quota read contract used by GET /storage/quota.
+type StorageQuotaReader interface {
+	StorageQuota(context.Context, uint64) (quota, used, reserved uint64, err error)
 }
 
 // ─── Главная структура ────────────────────────────────────────────────────────

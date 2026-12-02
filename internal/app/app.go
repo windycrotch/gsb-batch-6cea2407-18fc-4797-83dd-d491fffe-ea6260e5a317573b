@@ -125,6 +125,13 @@ func New(parent context.Context, prof *profiler.Profiler, redisCfg state.Redis) 
 		runAutoMigrate(ctx, "primary", d.Conn())
 	}
 
+	// Idempotent schema upgrade for the storage-migration lifecycle columns
+	// (cancel flag, worker heartbeat, quota hold ledger). Fresh air.sql schemas
+	// already have them; this covers databases initialized from older dumps.
+	if err := d.EnsureStorageMigrationLifecycle(ctx); err != nil {
+		logger.Warn("Storage migration lifecycle schema ensure failed: %v", err)
+	}
+
 	if err := d.EncryptAppConfigSensitiveValues(); err != nil {
 		logger.Fatal("Ошибка шифрования sensitive app_config: %v", err)
 	}
@@ -236,7 +243,17 @@ func New(parent context.Context, prof *profiler.Profiler, redisCfg state.Redis) 
 		cr.SetReservationSweep(webStorage.Reservations.Tick)
 	}
 	if webStorage.Migrations != nil {
-		cr.SetMigrationWorker(func(ctx context.Context) { _ = webStorage.Migrations.ProcessPending(ctx) })
+		// Asynchronous migration runs must outlive the triggering HTTP request;
+		// tie their base context to the app lifetime.
+		webStorage.Migrations.SetBaseContext(ctx)
+		cr.SetMigrationWorker(func(ctx context.Context) {
+			// Startup/periodic recovery: reclaim stale running jobs (crash /
+			// restart) and finalize interrupted cancels, then advance queued and
+			// retryable failed jobs. Never leave a job stuck in "running".
+			if err := webStorage.Migrations.RecoverAndProcess(ctx); err != nil {
+				logger.Warn("Cron: storage migration worker: %v", err)
+			}
+		})
 	}
 	if config.UserDeleteSoft() {
 		grace := config.UserDeleteGrace()

@@ -75,10 +75,12 @@ func newStorageServices(d *db.DB, x *exam.Exam, redisCli *redis.Client) (*web.St
 
 	if migrationService != nil {
 		sf := storageFactory
-		migrationService.SetPairResolver(func(ctx context.Context, userID uint64) (storage.Storage, storage.Storage, error) {
+		// resolveMigrationPair resolves the active (source) backend and the
+		// other (target) backend together with their durable type labels.
+		resolveMigrationPair := func(ctx context.Context, userID uint64) (storage.Storage, storage.Storage, storage.BackendType, storage.BackendType, error) {
 			cfg, cfgErr := d.StorageConfig(ctx, userID)
 			if cfgErr != nil {
-				return nil, nil, fmt.Errorf("failed to load config: %w", cfgErr)
+				return nil, nil, "", "", fmt.Errorf("failed to load config: %w", cfgErr)
 			}
 			var targetType storage.BackendType
 			if cfg.Type == storage.BackendInternal {
@@ -88,13 +90,19 @@ func newStorageServices(d *db.DB, x *exam.Exam, redisCli *redis.Client) (*web.St
 			}
 			source, srcErr := sf.Resolve(ctx, userID)
 			if srcErr != nil {
-				return nil, nil, fmt.Errorf("resolve source: %w", srcErr)
+				return nil, nil, "", "", fmt.Errorf("resolve source: %w", srcErr)
 			}
 			target, tgtErr := sf.ResolveByType(ctx, userID, targetType)
 			if tgtErr != nil {
-				return nil, nil, fmt.Errorf("resolve target: %w", tgtErr)
+				return nil, nil, "", "", fmt.Errorf("resolve target: %w", tgtErr)
 			}
-			return source, target, nil
+			return source, target, cfg.Type, targetType, nil
+		}
+
+		migrationService.SetPairResolverWithTypes(resolveMigrationPair)
+		migrationService.SetPairResolver(func(ctx context.Context, userID uint64) (storage.Storage, storage.Storage, error) {
+			source, target, _, _, err := resolveMigrationPair(ctx, userID)
+			return source, target, err
 		})
 
 		migrationService.SetCutover(func(ctx context.Context, userID uint64) error {
@@ -108,7 +116,7 @@ func newStorageServices(d *db.DB, x *exam.Exam, redisCli *redis.Client) (*web.St
 			} else {
 				newType = storage.BackendInternal
 			}
-			return d.SaveStorageConfig(ctx, storage.BackendConfig{
+			if err := d.SaveStorageConfig(ctx, storage.BackendConfig{
 				UserID:              userID,
 				Type:                newType,
 				Endpoint:            cfg.Endpoint,
@@ -116,12 +124,23 @@ func newStorageServices(d *db.DB, x *exam.Exam, redisCli *redis.Client) (*web.St
 				Region:              cfg.Region,
 				AccessKeyCiphertext: cfg.AccessKeyCiphertext,
 				SecretKeyCiphertext: cfg.SecretKeyCiphertext,
-			})
+			}); err != nil {
+				return err
+			}
+			// Drop the factory's cached routing so post-cutover uploads resolve
+			// the new active backend immediately.
+			if invalidateErr := sf.InvalidateConfigCache(ctx, userID); invalidateErr != nil {
+				logger.Warn("storage migration cutover: failed to invalidate config cache for user %d: %v", userID, invalidateErr)
+			}
+			return nil
 		})
 
 		if redisCli != nil {
 			migrationService.SetLocker(redisCli)
 		}
+		// Migration holds share the same user_storage_quota ledger as upload
+		// reservations; the repository release is idempotent per migration.
+		migrationService.SetQuota(d)
 	}
 
 	var reservationService *storageusecase.ReservationService
@@ -143,6 +162,7 @@ func newStorageServices(d *db.DB, x *exam.Exam, redisCli *redis.Client) (*web.St
 		Sessions:     sessionService,
 		Reservations: reservationService,
 		Migrations:   migrationService,
+		Quota:        d,
 	}, nil
 }
 

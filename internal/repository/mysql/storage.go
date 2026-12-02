@@ -233,44 +233,72 @@ func (i *Implementation) CreateMigration(ctx context.Context, userID uint64, sou
 		return storageusecase.MigrationRecord{}, fmt.Errorf("invalid migration backend types")
 	}
 
-	var active uint64
-	if err := i.Conn().QueryRowContext(ctx, `SELECT COUNT(*) FROM storage_migrations WHERE user_id=? AND state IN ('pending','running')`, userID).Scan(&active); err != nil {
+	// Serialize concurrent starts for the same user on the users row. The
+	// active-count check inside the transaction makes the second concurrent
+	// request fail with ErrMigrationActive instead of inserting a second job
+	// that would write the same object batch in parallel.
+	tx, err := i.Conn().BeginTx(ctx, nil)
+	if err != nil {
 		return storageusecase.MigrationRecord{}, err
 	}
+	defer func() { _ = tx.Rollback() }()
 
-	if active > 0 {
-		return storageusecase.MigrationRecord{}, fmt.Errorf("migration already active for user")
+	var userExists int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM users WHERE Id=? FOR UPDATE`, userID).Scan(&userExists); err != nil {
+		return storageusecase.MigrationRecord{}, err
 	}
-	result, err := i.Conn().ExecContext(ctx, `INSERT INTO storage_migrations (user_id, source_type, target_type, state, manifest) VALUES (?, ?, ?, 'pending', JSON_OBJECT())`, userID, sourceType, targetType)
+	if userExists == 0 {
+		return storageusecase.MigrationRecord{}, fmt.Errorf("user %d not found", userID)
+	}
 
+	var active uint64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM storage_migrations WHERE user_id=? AND state IN ('pending','running')`, userID).Scan(&active); err != nil {
+		return storageusecase.MigrationRecord{}, err
+	}
+	if active > 0 {
+		return storageusecase.MigrationRecord{}, fmt.Errorf("%w: migration already active for user", storageusecase.ErrMigrationActive)
+	}
+
+	result, err := tx.ExecContext(ctx, `INSERT INTO storage_migrations (user_id, source_type, target_type, state, manifest) VALUES (?, ?, ?, 'pending', JSON_OBJECT())`, userID, sourceType, targetType)
 	if err != nil {
 		return storageusecase.MigrationRecord{}, err
 	}
 	id, err := result.LastInsertId()
-
 	if err != nil {
 		return storageusecase.MigrationRecord{}, err
 	}
+	if err := tx.Commit(); err != nil {
+		return storageusecase.MigrationRecord{}, err
+	}
 
-	return storageusecase.MigrationRecord{ID: uint64(id), UserID: userID, State: storageusecase.MigrationPending, UpdatedAt: time.Now()}, nil
+	return storageusecase.MigrationRecord{ID: uint64(id), UserID: userID, State: storageusecase.MigrationPending, SourceType: sourceType, TargetType: targetType, UpdatedAt: time.Now()}, nil
 }
 
+// migrationManifestUpdate writes progress counters/keys and the phase into the
+// JSON manifest. It also refreshes heartbeat_at so the recovery sweep can tell
+// a live worker from a crashed one (the dedicated heartbeat ticker covers long
+// single-object copies).
 func (i *Implementation) UpdateMigration(ctx context.Context, record storageusecase.MigrationRecord) error {
 	if record.ID == 0 {
 		return fmt.Errorf("invalid migration ID")
 	}
 
 	keys, _ := json.Marshal(record.VerifiedKeys)
+	phase := record.Phase
+	if phase == "" {
+		phase = storageusecase.MigrationPhaseCopy
+	}
 	_, err := i.Conn().ExecContext(ctx, `
     UPDATE storage_migrations
-    SET state=?, last_error=?,
+    SET state=?, last_error=?, heartbeat_at=NOW(3),
         manifest=JSON_SET(
             COALESCE(manifest, JSON_OBJECT()),
             '$.copied', ?,
             '$.verified', ?,
             '$.deleted', ?,
             '$.total', ?,
-            '$.verified_keys', ?
+            '$.phase', ?,
+            '$.verified_keys', CAST(? AS JSON)
         )
     WHERE id=?`,
 		record.State,
@@ -279,6 +307,7 @@ func (i *Implementation) UpdateMigration(ctx context.Context, record storageusec
 		record.Verified,
 		record.Deleted,
 		record.Total,
+		phase,
 		string(keys),
 		record.ID,
 	)
@@ -289,16 +318,39 @@ func (i *Implementation) UpdateMigration(ctx context.Context, record storageusec
 func (i *Implementation) GetMigration(ctx context.Context, id uint64) (storageusecase.MigrationRecord, error) {
 	var r storageusecase.MigrationRecord
 	var keysJSON sql.NullString
-	var state, last sql.NullString
+	var state, last, phase, sourceType, targetType, workerID sql.NullString
+	var cancelRequested, quotaHeld sql.NullBool
+	var quotaBytes sql.NullInt64
 
-	err := i.Conn().QueryRowContext(ctx, `SELECT id, user_id, state, JSON_UNQUOTE(JSON_EXTRACT(manifest,'$.copied')), JSON_UNQUOTE(JSON_EXTRACT(manifest,'$.verified')), JSON_UNQUOTE(JSON_EXTRACT(manifest,'$.deleted')), JSON_UNQUOTE(JSON_EXTRACT(manifest,'$.total')), JSON_UNQUOTE(JSON_EXTRACT(manifest,'$.verified_keys')), last_error, updated_at FROM storage_migrations WHERE id=?`, id).Scan(&r.ID, &r.UserID, &state, &r.Copied, &r.Verified, &r.Deleted, &r.Total, &keysJSON, &last, &r.UpdatedAt)
+	err := i.Conn().QueryRowContext(ctx, `SELECT id, user_id, state,
+        COALESCE(JSON_UNQUOTE(JSON_EXTRACT(manifest,'$.copied')), '0'),
+        COALESCE(JSON_UNQUOTE(JSON_EXTRACT(manifest,'$.verified')), '0'),
+        COALESCE(JSON_UNQUOTE(JSON_EXTRACT(manifest,'$.deleted')), '0'),
+        COALESCE(JSON_UNQUOTE(JSON_EXTRACT(manifest,'$.total')), '0'),
+        JSON_UNQUOTE(JSON_EXTRACT(manifest,'$.phase')),
+        JSON_UNQUOTE(JSON_EXTRACT(manifest,'$.verified_keys')),
+        last_error, updated_at,
+        COALESCE(cancel_requested,0), COALESCE(quota_bytes,0), COALESCE(quota_held,0),
+        worker_id, source_type, target_type
+    FROM storage_migrations WHERE id=?`, id).Scan(
+		&r.ID, &r.UserID, &state, &r.Copied, &r.Verified, &r.Deleted, &r.Total,
+		&phase, &keysJSON, &last, &r.UpdatedAt,
+		&cancelRequested, &quotaBytes, &quotaHeld, &workerID, &sourceType, &targetType,
+	)
 	if err != nil {
 		return r, err
 	}
 
 	r.State = storageusecase.MigrationState(state.String)
+	r.Phase = phase.String
+	r.SourceType = storage.BackendType(sourceType.String)
+	r.TargetType = storage.BackendType(targetType.String)
+	r.WorkerID = workerID.String
+	r.CancelRequested = cancelRequested.Bool
+	r.QuotaBytes = quotaBytes.Int64
+	r.QuotaHeld = quotaHeld.Bool
 
-	if keysJSON.Valid {
+	if keysJSON.Valid && keysJSON.String != "" {
 		_ = json.Unmarshal([]byte(keysJSON.String), &r.VerifiedKeys)
 	}
 
@@ -307,15 +359,21 @@ func (i *Implementation) GetMigration(ctx context.Context, id uint64) (storageus
 	return r, nil
 }
 
+// CancelMigration keeps the legacy MigrationCanceller contract for queued and
+// failed jobs. The HTTP/service cancel flow uses RequestMigrationCancel plus
+// MarkMigrationCancelled so running jobs are cleaned up before the terminal
+// state is visible. The transition is idempotent for already-cancelled rows.
 func (i *Implementation) CancelMigration(ctx context.Context, id uint64) error {
-	result, err := i.Conn().ExecContext(ctx, `UPDATE storage_migrations SET state='cancelled' WHERE id=? AND state IN ('pending','failed')`, id)
+	result, err := i.Conn().ExecContext(ctx, `UPDATE storage_migrations SET state='cancelled', cancel_requested=1 WHERE id=? AND state IN ('pending','failed','cancelled')`, id)
 	if err != nil {
 		return err
 	}
 
 	n, _ := result.RowsAffected()
-	if n != 1 {
-		return fmt.Errorf("migration is running, completed, or not found")
+	if n == 0 {
+		// Running or completed: the caller decides via GetMigration; a
+		// completed job is an idempotent cancel no-op.
+		return fmt.Errorf("migration is running or completed, or not found")
 	}
 
 	return nil

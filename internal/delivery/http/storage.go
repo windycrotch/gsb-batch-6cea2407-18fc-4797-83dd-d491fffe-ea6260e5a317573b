@@ -125,10 +125,13 @@ func (w *Web) GetStorageQuota(c *gin.Context) {
 		return
 	}
 
-	quotaReader, ok := any(w.db).(interface {
-		StorageQuota(context.Context, uint64) (uint64, uint64, uint64, error)
-	})
-	if !ok {
+	quotaReader := w.storage.Quota
+	if quotaReader == nil {
+		quotaReader, _ = any(w.db).(interface {
+			StorageQuota(context.Context, uint64) (uint64, uint64, uint64, error)
+		})
+	}
+	if quotaReader == nil {
 		c.JSON(http.StatusNotImplemented, gin.H{"error": "storage quota repository unavailable"})
 		return
 	}
@@ -666,162 +669,6 @@ func (w *Web) StorageHealth(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"ok": true})
-}
-
-// StartStorageMigration godoc
-// @Summary Запустить миграцию хранилища
-// @Tags storage
-// @Produce json
-// @Security BearerAuth
-// @Success 200 {object} map[string]any
-// @Failure 400 {object} map[string]string
-// @Failure 401 {object} map[string]string
-// @Failure 500 {object} map[string]string
-// @Failure 503 {object} map[string]string
-// @Router /storage/migration [post]
-func (w *Web) StartStorageMigration(c *gin.Context) {
-	userID, ok := getUserID(c)
-	if !ok {
-		return
-	}
-
-	if w.storage.Migrations == nil || w.storage.Factory == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "migration is not configured"})
-		return
-	}
-
-	cfg, err := w.db.StorageConfig(c.Request.Context(), userID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load storage config"})
-		return
-	}
-
-	var targetType storage.BackendType
-	if cfg.Type == storage.BackendInternal {
-		targetType = storage.BackendExternal
-	} else {
-		targetType = storage.BackendInternal
-	}
-
-	source, target, resolveErr := resolveMigrationPair(c.Request.Context(), w.storage.Factory, w.db, userID, targetType)
-	if resolveErr != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": resolveErr.Error()})
-		return
-	}
-
-	record, startErr := w.storage.Migrations.StartWithTypes(c.Request.Context(), userID, source, target, cfg.Type, targetType)
-	if startErr != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "migration failed: " + startErr.Error()})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"id":          record.ID,
-		"state":       record.State,
-		"source_type": cfg.Type,
-		"target_type": targetType,
-	})
-}
-
-type userConfigProvider interface {
-	StorageConfig(context.Context, uint64) (storage.BackendConfig, error)
-}
-
-func resolveMigrationPair(ctx context.Context, factory *storage.StorageFactory, cfgProvider userConfigProvider, userID uint64, targetType storage.BackendType) (storage.Storage, storage.Storage, error) {
-	if factory == nil {
-		return nil, nil, fmt.Errorf("storage factory is nil")
-	}
-
-	cfg, err := cfgProvider.StorageConfig(ctx, userID)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to load storage config: %w", err)
-	}
-	if cfg.Type == targetType {
-		return nil, nil, fmt.Errorf("already using target storage type")
-	}
-
-	// Source = current active backend
-	source, srcErr := factory.Resolve(ctx, userID)
-	if srcErr != nil {
-		return nil, nil, fmt.Errorf("failed to resolve source: %w", srcErr)
-	}
-
-	// Target = the other backend
-	target, tgtErr := factory.ResolveByType(ctx, userID, targetType)
-	if tgtErr != nil {
-		return nil, nil, fmt.Errorf("failed to resolve target: %w", tgtErr)
-	}
-
-	return source, target, nil
-}
-
-// GetStorageMigration godoc
-// @Summary Получить статус миграции хранилища
-// @Tags storage
-// @Produce json
-// @Security BearerAuth
-// @Param id path integer true "ID миграции"
-// @Success 200 {object} map[string]any
-// @Failure 400 {object} map[string]string
-// @Failure 401 {object} map[string]string
-// @Failure 404 {object} map[string]string
-// @Router /storage/migration/{id} [get]
-func (w *Web) GetStorageMigration(c *gin.Context) {
-	userID, ok := getUserID(c)
-	if !ok {
-		return
-	}
-
-	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid migration id"})
-		return
-	}
-
-	r, err := w.db.GetMigration(c.Request.Context(), id)
-	if err != nil || r.UserID != userID {
-		c.JSON(http.StatusNotFound, gin.H{"error": "migration not found"})
-		return
-	}
-
-	c.JSON(http.StatusOK, r)
-}
-
-// CancelStorageMigration godoc
-// @Summary Отменить миграцию хранилища
-// @Tags storage
-// @Security BearerAuth
-// @Param id path integer true "ID миграции"
-// @Success 204
-// @Failure 400 {object} map[string]string
-// @Failure 401 {object} map[string]string
-// @Failure 404 {object} map[string]string
-// @Failure 409 {object} map[string]string
-// @Router /storage/migration/{id}/cancel [post]
-func (w *Web) CancelStorageMigration(c *gin.Context) {
-	userID, ok := getUserID(c)
-	if !ok {
-		return
-	}
-
-	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid migration id"})
-		return
-	}
-
-	r, err := w.db.GetMigration(c.Request.Context(), id)
-	if err != nil || r.UserID != userID {
-		c.JSON(http.StatusNotFound, gin.H{"error": "migration not found"})
-		return
-	}
-
-	if err := w.db.CancelMigration(c.Request.Context(), id); err != nil {
-		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
-		return
-	}
-
-	c.Status(http.StatusNoContent)
 }
 
 // PresignStorageDownload godoc
