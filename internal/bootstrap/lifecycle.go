@@ -71,9 +71,19 @@ func (a *Application) Close(ctx context.Context) error {
 		return ErrInvalidContext
 	}
 	a.closeOnce.Do(func() {
-		if a.server != nil {
-			a.server.StopAccepting()
-		}
+		// StopAccepting은 어댑터가 제공하는 콜백이므로 패닉해도 정리 고루틴을
+		// 시작하고 Close 호출자들이 closeDone에서 깨어날 수 있게 해야 합니다.
+		func() {
+			defer func() {
+				if value := recover(); value != nil {
+					a.closeErr = errors.Join(a.closeErr, fmt.Errorf("HTTP adapter StopAccepting panicked: %v", value))
+					log.Printf("[Bootstrap] HTTP adapter StopAccepting panic: %v", value)
+				}
+			}()
+			if a.server != nil {
+				a.server.StopAccepting()
+			}
+		}()
 		go a.closeResources(time.Now().Add(a.shutdownTimeout()))
 	})
 	select {
@@ -91,6 +101,15 @@ func (a *Application) Close(ctx context.Context) error {
 
 func (a *Application) closeResources(deadline time.Time) {
 	defer close(a.closeDone)
+	// 마지막 방어선: 정리 순서 실행 자체에서 예상치 못한 패닉이 탈출해도 대기 중인
+	// Close 호출자는 closeDone로 깨어나고 프로세스가 죽지 않도록 합니다.
+	// 개별 정리 콜백의 패닉은 아래 step/closeResource에서 이미 복구됩니다.
+	defer func() {
+		if value := recover(); value != nil {
+			a.closeErr = errors.Join(a.closeErr, fmt.Errorf("bootstrap cleanup orchestration panicked: %v", value))
+			log.Printf("[Bootstrap] cleanup orchestration panic: %v", value)
+		}
+	}()
 	step := func(name string, close func() error) {
 		if err := closeResource(name, close); err != nil {
 			a.closeErr = errors.Join(a.closeErr, err)
@@ -98,7 +117,7 @@ func (a *Application) closeResources(deadline time.Time) {
 		}
 	}
 	if a.wsSender != nil {
-		a.wsSender.Close()
+		step("WebSocket sender", func() error { a.wsSender.Close(); return nil })
 	}
 	if a.wsRuntime != nil {
 		step("WebSocket runtime", func() error { a.wsRuntime.Stop(); return nil })
@@ -127,7 +146,7 @@ func (a *Application) closeResources(deadline time.Time) {
 		}
 	}
 	if a.stopPublishing != nil {
-		a.stopPublishing()
+		step("event publishing", func() error { a.stopPublishing(); return nil })
 	}
 	for i := len(a.publishers) - 1; i >= 0; i-- {
 		publisher := a.publishers[i]
