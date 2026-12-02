@@ -1,0 +1,20 @@
+# ⚙️ Settings
+
+## Profile
+
+=> /users/name 📛 Display name
+=> /users/bio 📜 Bio
+=> /users/metadata 💳 Metadata
+=> /users/avatar 🗿 Avatar
+
+## Account
+
+=> /users/certificates 🎓 Certificates
+=> /users/invitations 🎟️ Invitations
+=> /users/ttl ⏳ Post deletion policy
+
+## Migration
+
+=> /users/alias 🔗 Set account alias
+=> /users/move 📦 Move account
+=> /users/portability 🚲 Data portability

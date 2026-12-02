@@ -1,0 +1,163 @@
+# 🛟 Help
+
+## About {{.Domain}}
+
+This server runs tootik, a text-based social network.
+=> https://github.com/dimkr/tootik The tootik project
+
+## Menu
+
+> 📻 My feed
+
+This page shows posts by followed users.
+
+> 📞 Mentions
+
+This page shows posts by followed users that mention you.
+
+> ⚡️ Follows
+
+This page shows a list of users you follow, sorted by last activity.
+
+> 🐕 Followers
+
+This page shows a list of users that follow you.
+
+By default, incoming follow requests are approved automatically on your behalf. This page allows you to enable manual approval of follow requests and reject previously approved requests.
+
+> 😈 My profile
+
+This page shows your profile.
+
+> 📡 Local feed
+
+This page shows public posts published on this server.
+
+> 🏕️ Communities
+
+This page shows communities on this server.
+
+> 🔥 Hashtags
+
+This page shows popular hashtags, allowing you to discover trends and shared interests.
+
+> 🔭 View profile
+
+Use this tool to locate a user in the fediverse and see the posts published by this user that were received by this server. The list of posts can be incomplete or even empty if nobody on this server follows this user. You can follow, unfollow or message a following user through the user's page.
+
+> 🔖 Bookmarks
+
+This page shows bookmarked posts.
+
+> 🔎 Search posts
+
+This is a full-text search tool that lists posts containing keyword(s), ordered by relevance and limited to {{.Config.MaxFTSResults}} results.
+
+> 📣 New post
+
+Follow this link to publish a post visible to:
+* Mentioned users only, or
+* Your followers and mentioned users, or
+* Anyone (public)
+
+You can upload a plain text file over Titan, instead of typing your post in the input prompt (use your client certificate for authentication).
+
+Only public posts can be quoted.
+
+> ⚙️ Settings
+
+This page allows you to:
+* Set your display name (up to {{.Config.MaxDisplayNameLength}} characters long)
+* Set the short (up to {{.Config.MaxBioLength}} characters long) description that appears at the top of your profile
+* Define up to {{.Config.MaxMetadataFields}} profile metadata fields
+* Enable manual approval of follow requests and manage pending ones
+* Set an account alias, to allow account migration to this instance
+* Notify followers about account migration from this instance
+* Configure data portability
+* Upload a .png, .jpg or .gif image to serve as your avatar (use your client certificate for authentication): up to {{.Config.MaxAvatarWidth}}x{{.Config.MaxAvatarHeight}} and {{.Config.MaxAvatarSize}} bytes, downscaled to {{.Config.AvatarWidth}}x{{.Config.AvatarHeight}}
+* Manage client certificates associated with your account
+* Create up to {{.Config.MaxInvitationsPerUser}} invitations for new users
+* Enable automatic deletion of old posts; bookmarked posts are not deleted
+
+> 📊 Status
+
+This page shows various statistics about this server and the parts of the fediverse it's connected to.
+
+## Posts
+
+Posts should be up to {{.Config.MaxPostsLength}} characters long.
+
+### Links, Mentions and Hashtags
+
+Links are detected automatically and don't need to be wrapped with HTML <a> tags or preceded by a => marker.
+
+Mentioned users should be preceded by @, i.e. @user or @user@host. If the host part is unspecified, tootik tries to guess it using:
+* Thread participants and recipients (if this is a reply)
+* Followed users
+* Users on {{.Domain}}
+
+To mention a community, use ! instead of @, i.e. !community or !community@host.
+
+To start a new thread in a community, follow the community and mention the community in a public post. The community will send the post and its replies to all followers of the community.
+
+Tags should be preceded by #, i.e. #topic.
+
+### Polls
+
+Polls are posts that follow the form:
+
+```
+	[POLL Poll question] option A | option B | option C
+```
+
+For example:
+
+```
+	[POLL Does #tootik support polls now?] Yes | No | I don't know
+```
+
+Polls must have between 2 and {{.Config.PollMaxOptions}} multi-choice options, and end after {{printf "%s" .Config.PollDuration}}.
+
+## Registration
+
+The username of a newly created account is the Common Name property of the client certificate used.
+
+Settings → Data portability allows one to view the private key used to prove the ownership over an account and configure the list of gateways.
+
+Only one account on this server can use a particular private key: if all client certificates associated with your account are lost or expired, you won't be able to register again with same key to restore access to your account.
+
+## Client Certificates ("Identities")
+
+To associate an additional client certificate with your account:
+* Create a new client certificate with the same Common Name as your current certificate
+* Register using the new certificate: this will add the certificate to the list of certificates waiting for your approval
+* While authenticated using the old certificate, use Settings → Certificates to approve the new one
+* To secure your account, use Settings → Certificates to revoke access for certificates you don't use anymore
+
+Client certificates get rejected automatically after {{.Config.CertificateApprovalTimeout}} without approval.
+
+## Invitations
+
+If invitations are enabled, registration requires a valid invitation code generated by an existing user.
+
+Users are allowed a maximum of {{.Config.MaxInvitationsPerUser}} unused invitation codes. Each invitation code can be used only once, with one client certificate, and expires after {{.Config.InvitationTimeout}}.
+
+## Account Migration
+
+Successful migration should preserve followers by moving them from the old account to the new account. Posts and other user actions are not migrated.
+
+To migrate an account to this instance:
+* Register on this instance (if you haven't already)
+* Set the old account as an alias of the new account
+* Use Settings → Set account alias to set the new account as an alias of the old account
+* Follow the account migration procedure of your existing instance
+
+To migrate an account from this instance:
+* Register an account on another instance (if you don't have one)
+* Use Settings → Set account alias to set the new account as an alias of the old account
+* Set the old account as an alias of the new account
+* Use Settings → Move account
+
+Migration can take time due to caching: it can take time for tootik to notice a newly added alias.
+
+tootik does not disable the moved account, but the account cannot be moved again.

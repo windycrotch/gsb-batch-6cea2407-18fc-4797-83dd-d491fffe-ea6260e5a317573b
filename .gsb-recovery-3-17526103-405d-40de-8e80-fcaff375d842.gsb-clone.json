@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "repository": "dimkr/tootik",
+  "sourceName": ".gsb-recovery-3-17526103-405d-40de-8e80-fcaff375d842",
+  "stagingName": ".gsb-recovery-3-17526103-405d-40de-8e80-fcaff375d842.import-a2a33741-0c77-4ee1-b3fc-b18cb3222f2f",
+  "upstreamSha": "41de7ec026875c1109b5caf0b2bdb48ce6dd33f9",
+  "treeSha256": "28851feefa4fda1dc1a60c3af682d59f771f776e2de09ed4faa4b30ef792b60b",
+  "completedAt": "2026-12-02T10:18:58.314Z"
+}
