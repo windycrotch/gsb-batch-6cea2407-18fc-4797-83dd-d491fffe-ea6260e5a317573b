@@ -1,0 +1,45 @@
+package handlers
+
+import (
+	"net/http"
+
+	coreerrors "github.com/Authula/authula/core/errors"
+	"github.com/Authula/authula/models"
+	"github.com/Authula/authula/plugins/api-key/types"
+	"github.com/Authula/authula/plugins/api-key/usecases"
+	"github.com/Authula/authula/util"
+)
+
+type CreateApiKeyHandler struct {
+	UseCases *usecases.UseCases
+}
+
+func (h *CreateApiKeyHandler) Handle() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		reqCtx, _ := models.GetRequestContext(ctx)
+
+		var req types.CreateApiKeyRequest
+		if err := util.ParseJSON(r, &req); err != nil {
+			reqCtx.SetJSONResponse(http.StatusUnprocessableEntity, map[string]any{"message": err.Error()})
+			reqCtx.Handled = true
+			return
+		}
+		if err := req.Validate(); err != nil {
+			reqCtx.SetJSONResponse(http.StatusUnprocessableEntity, map[string]any{"message": err.Error()})
+			reqCtx.Handled = true
+			return
+		}
+
+		result, err := h.UseCases.Create(ctx, reqCtx.Actor, req)
+		if err != nil {
+			coreerrors.HandleError(err, reqCtx)
+			return
+		}
+
+		reqCtx.SetJSONResponse(http.StatusCreated, &types.CreateApiKeyResponse{
+			RawApiKey: result.RawApiKey,
+			ApiKey:    result.ApiKey,
+		})
+	}
+}

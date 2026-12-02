@@ -1,0 +1,58 @@
+package handlers
+
+import (
+	"net/http"
+
+	coreerrors "github.com/Authula/authula/core/errors"
+	"github.com/Authula/authula/models"
+	"github.com/Authula/authula/plugins/api-key/types"
+	"github.com/Authula/authula/plugins/api-key/usecases"
+	"github.com/Authula/authula/util"
+)
+
+type UpdateApiKeyHandler struct {
+	UseCases *usecases.UseCases
+}
+
+func (h *UpdateApiKeyHandler) Handle() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		reqCtx, _ := models.GetRequestContext(ctx)
+
+		id := r.PathValue("id")
+		if id == "" {
+			reqCtx.SetJSONResponse(http.StatusBadRequest, map[string]any{"message": "id is required"})
+			reqCtx.Handled = true
+			return
+		}
+
+		var req types.UpdateApiKeyRequest
+		if err := util.ParseJSON(r, &req); err != nil {
+			reqCtx.SetJSONResponse(http.StatusUnprocessableEntity, map[string]any{"message": err.Error()})
+			reqCtx.Handled = true
+			return
+		}
+		if err := req.Validate(); err != nil {
+			reqCtx.SetJSONResponse(http.StatusUnprocessableEntity, map[string]any{"message": err.Error()})
+			reqCtx.Handled = true
+			return
+		}
+
+		apiKey, err := h.UseCases.Update(ctx, reqCtx.Actor, id, types.UpdateApiKeyData{
+			Name:                 req.Name,
+			Enabled:              req.Enabled,
+			RateLimitEnabled:     req.RateLimitEnabled,
+			RateLimitTimeWindow:  req.RateLimitTimeWindow,
+			RateLimitMaxRequests: req.RateLimitMaxRequests,
+			ExpiresAt:            req.ExpiresAt,
+			Permissions:          req.Permissions,
+			Metadata:             req.Metadata,
+		})
+		if err != nil {
+			coreerrors.HandleError(err, reqCtx)
+			return
+		}
+
+		reqCtx.SetJSONResponse(http.StatusOK, types.UpdateApiKeyResponse{ApiKey: apiKey})
+	}
+}

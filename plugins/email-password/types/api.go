@@ -1,0 +1,135 @@
+package types
+
+import (
+	"strings"
+
+	"github.com/Authula/authula/models"
+)
+
+type SignUpRequest struct {
+	Name        string         `json:"name" required:"true" nullable:"false"`
+	Email       string         `json:"email" required:"true" nullable:"false"`
+	Password    string         `json:"password" required:"true" nullable:"false"`
+	Image       *string        `json:"image,omitempty" nullable:"true"`
+	Metadata    map[string]any `json:"metadata,omitempty" nullable:"true"`
+	CallbackURL *string        `json:"callback_url,omitempty" nullable:"true"`
+}
+
+func (p *SignUpRequest) Validate() error {
+	p.Name = strings.TrimSpace(p.Name)
+	p.Email = strings.ToLower(strings.TrimSpace(p.Email))
+	p.Password = strings.TrimSpace(p.Password)
+	if p.Image != nil {
+		*p.Image = strings.TrimSpace(*p.Image)
+	}
+	if p.CallbackURL != nil {
+		*p.CallbackURL = strings.TrimSpace(*p.CallbackURL)
+	}
+	return nil
+}
+
+type SignUpResult struct {
+	User         *models.User
+	Session      *models.Session
+	SessionToken string // Empty string if auto sign-in is disabled
+}
+
+type SignUpResponse struct {
+	User    *models.User    `json:"user" required:"true" nullable:"false"`
+	Session *models.Session `json:"session" required:"true" nullable:"false"`
+}
+
+type SignInRequest struct {
+	Email       string  `json:"email" required:"true" nullable:"false"`
+	Password    string  `json:"password" required:"true" nullable:"false"`
+	CallbackURL *string `json:"callback_url,omitempty" nullable:"true"`
+}
+
+func (p *SignInRequest) Validate() error {
+	p.Email = strings.ToLower(strings.TrimSpace(p.Email))
+	p.Password = strings.TrimSpace(p.Password)
+	if p.CallbackURL != nil {
+		*p.CallbackURL = strings.TrimSpace(*p.CallbackURL)
+	}
+	return nil
+}
+
+type SignInResult struct {
+	User         *models.User
+	Session      *models.Session
+	SessionToken string
+}
+
+type SignInResponse struct {
+	User    *models.User    `json:"user" required:"true" nullable:"false"`
+	Session *models.Session `json:"session" required:"true" nullable:"false"`
+}
+
+type VerifyEmailRequest struct {
+	Token       string  `json:"token" required:"true" nullable:"false"`
+	CallbackURL *string `json:"callback_url,omitempty" nullable:"true"`
+}
+
+func (p *VerifyEmailRequest) Validate() error {
+	p.Token = strings.TrimSpace(p.Token)
+	if p.CallbackURL != nil {
+		*p.CallbackURL = strings.TrimSpace(*p.CallbackURL)
+	}
+	return nil
+}
+
+type SendEmailVerificationRequest struct {
+	CallbackURL *string `json:"callback_url,omitempty" nullable:"true"`
+}
+
+func (p *SendEmailVerificationRequest) Validate() error {
+	if p.CallbackURL != nil {
+		*p.CallbackURL = strings.TrimSpace(*p.CallbackURL)
+	}
+	return nil
+}
+
+type RequestPasswordResetRequest struct {
+	Email       string  `json:"email" required:"true" nullable:"false"`
+	CallbackURL *string `json:"callback_url,omitempty" nullable:"true"`
+}
+
+func (p *RequestPasswordResetRequest) Validate() error {
+	p.Email = strings.ToLower(strings.TrimSpace(p.Email))
+	if p.CallbackURL != nil {
+		*p.CallbackURL = strings.TrimSpace(*p.CallbackURL)
+	}
+	return nil
+}
+
+type RequestEmailChangeRequest struct {
+	NewEmail    string  `json:"new_email" required:"true" nullable:"false"`
+	CallbackURL *string `json:"callback_url,omitempty" nullable:"true"`
+}
+
+func (p *RequestEmailChangeRequest) Validate() error {
+	p.NewEmail = strings.ToLower(strings.TrimSpace(p.NewEmail))
+	if p.CallbackURL != nil {
+		*p.CallbackURL = strings.TrimSpace(*p.CallbackURL)
+	}
+	return nil
+}
+
+type ChangePasswordRequest struct {
+	Token    string `json:"token" required:"true" nullable:"false"`
+	Password string `json:"password" required:"true" nullable:"false"`
+}
+
+func (p *ChangePasswordRequest) Validate() error {
+	p.Token = strings.TrimSpace(p.Token)
+	p.Password = strings.TrimSpace(p.Password)
+	return nil
+}
+
+type ChangePasswordResponse struct {
+	Message string `json:"message" required:"true" nullable:"false"`
+}
+
+type ChangeEmailResponse struct {
+	Message string `json:"message" required:"true" nullable:"false"`
+}
