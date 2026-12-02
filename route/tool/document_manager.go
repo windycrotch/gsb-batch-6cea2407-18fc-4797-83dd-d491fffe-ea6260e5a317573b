@@ -1,0 +1,474 @@
+package tool
+
+import (
+	"database/sql"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/dlclark/regexp2"
+)
+
+func Do_edit_replace(db *sql.DB, data string) string {
+	rows := Query_DB(
+		db,
+		`select html, plus from html_filter where kind = 'replace_filter'`,
+	)
+	defer rows.Close()
+
+	for rows.Next() {
+		pattern := ""
+		replacement := ""
+		if rows.Scan(&pattern, &replacement) != nil {
+			continue
+		}
+
+		r, err := regexp2.Compile(pattern, 0)
+		if err != nil {
+			continue
+		}
+
+		value, err := r.Replace(data, replacement, -1, -1)
+		if err == nil {
+			data = value
+		}
+	}
+
+	return data
+}
+
+func Do_edit_filter(db *sql.DB, config Config, doc_name string, data string) bool {
+	if !Check_permission(db, "edit_filter_pass", config.IP) {
+		rows := Query_DB(
+			db,
+			`select plus, plus_t from html_filter where kind = 'regex_filter' and plus != ''`,
+		)
+		defer rows.Close()
+
+		for rows.Next() {
+			var plus string
+			var plus_t string
+
+			err := rows.Scan(&plus, &plus_t)
+			if err != nil {
+				panic(err)
+			}
+
+			r, err := regexp2.Compile(plus, 0)
+			if err != nil {
+				continue
+			}
+
+			m, err := r.MatchString(data)
+			if err == nil && m {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+func Do_edit_send_require_check(db *sql.DB, config Config, data string) bool {
+	if !Check_permission(db, "edit_bottom_compulsion_pass", config.IP) {
+		var check string
+
+		QueryRow_DB(
+			db,
+			`select data from other where name = "edit_bottom_compulsion"`,
+			[]any{&check},
+		)
+		if check != "" && data == "" {
+			return false
+		}
+	}
+
+	return true
+}
+
+func Do_edit_text_checkbox_check(db *sql.DB, config Config, data string) bool {
+	var check string
+
+	QueryRow_DB(
+		db,
+		`select data from other where name = "copyright_checkbox_text"`,
+		[]any{&check},
+	)
+
+	if check != "" && data != "yes" {
+		return false
+	}
+
+	return true
+}
+
+func Do_edit_slow_check(db *sql.DB, config Config, do_type string) bool {
+	if Check_permission(db, "slow_edit_pass", config.IP) {
+		return true
+	}
+
+	setting_name := "slow_thread"
+	last_edit_query := "select date_data.set_data from bbs_data date_data join bbs_data user_data on user_data.set_name = 'comment_user_id' and user_data.set_id = date_data.set_id and user_data.set_code = date_data.set_code where date_data.set_name = 'comment_date' and date_data.set_id like '-1-%' and user_data.set_data = ? order by date_data.set_data desc limit 1"
+	if do_type == "edit" {
+		setting_name = "slow_edit"
+		last_edit_query = `select date from history where ip = ? order by date desc limit 1`
+	}
+
+	var check string
+	QueryRow_DB(
+		db,
+		"select data from other where name = ?",
+		[]any{&check},
+		setting_name,
+	)
+	if check == "" {
+		return true
+	}
+
+	var last_edit string
+	QueryRow_DB(db, last_edit_query, []any{&last_edit}, config.IP)
+	if last_edit == "" {
+		return true
+	}
+
+	last_edit_compact := strings.NewReplacer(
+		" ", "",
+		":", "",
+		"-", "",
+	).Replace(last_edit)
+	last_edit_num := Str_to_int(last_edit_compact)
+	now_edit_num := Str_to_int(
+		time.Now().Add(-time.Duration(Str_to_int(check)) * time.Second).Format("20060102150405"),
+	)
+	return last_edit_num <= now_edit_num
+}
+
+// Do_edit_max_length_check : over is false, under is true
+func Do_edit_max_length_check(db *sql.DB, config Config, data string) bool {
+	return Do_max_length_check(db, "document_content_max_length", data)
+}
+
+func Do_bbs_max_length_check(db *sql.DB, config Config, data string) bool {
+	return Do_max_length_check(db, "bbs_content_max_length", data)
+}
+
+func Do_max_length_check(db *sql.DB, name string, data string) bool {
+	var check string
+
+	exist := QueryRow_DB(
+		db,
+		"select data from other where name = ?",
+		[]any{&check},
+		name,
+	)
+
+	if !exist || check == "" {
+		return true
+	}
+
+	return Get_len(data) <= Str_to_int(check)
+}
+
+func Get_title_length_limit(db *sql.DB, type_check string) string {
+	setting_name := "title_max_length"
+	if type_check == "topic" {
+		setting_name = "title_topic_max_length"
+	}
+
+	limit := ""
+	QueryRow_DB(
+		db,
+		"select data from other where name = ? and coverage = ''",
+		[]any{&limit},
+		setting_name,
+	)
+
+	return limit
+}
+
+func Do_title_length_check(db *sql.DB, title string, type_check string) bool {
+	limit := Get_title_length_limit(db, type_check)
+	if limit == "" {
+		return true
+	}
+
+	limit_int := Str_to_int(limit)
+	if limit_int <= 0 {
+		return true
+	}
+
+	return Get_len(title) <= limit_int
+}
+
+func Get_document_revision(db *sql.DB, doc_name string) string {
+	revision := "0"
+	QueryRow_DB(
+		db,
+		"select id from history where title = ? order by id + 0 desc limit 1",
+		[]any{&revision},
+		doc_name,
+	)
+
+	if revision == "" {
+		return "0"
+	}
+
+	return revision
+}
+
+func Get_edit_length_diff(a string, b string) string {
+	a_len := Get_len(a)
+	b_len := Get_len(b)
+
+	if a_len > b_len {
+		diff_len := a_len - b_len
+		diff_len_str := strconv.Itoa(diff_len)
+
+		return "-" + diff_len_str
+	} else if b_len > a_len {
+		diff_len := b_len - a_len
+		diff_len_str := strconv.Itoa(diff_len)
+
+		return "+" + diff_len_str
+	} else {
+		return "0"
+	}
+}
+
+func Do_watchlist_alarm_send(db *sql.DB, config Config, doc_name string) {
+	rows := Query_DB(
+		db,
+		`select id from user_set where name = 'watchlist' and data = ?`,
+		doc_name,
+	)
+	defer rows.Close()
+
+	for rows.Next() {
+		var id string
+
+		err := rows.Scan(&id)
+		if err != nil {
+			panic(err)
+		}
+
+		Send_alarm(
+			db,
+			config.IP,
+			id,
+			`<a href="/w/`+Url_parser(doc_name)+`">`+HTML_escape(doc_name)+`</a>`,
+		)
+	}
+}
+
+func Do_add_history(db DB_runner, doc_name string, data string, date string, ip string, send string, length string, mode string, type_check string) {
+	if sql_db, ok := db.(*sql.DB); ok {
+		if err := DB_transaction(sql_db, func(tx *sql.Tx) error {
+			Do_add_history(tx, doc_name, data, date, ip, send, length, mode, type_check)
+			return nil
+		}); err != nil {
+			panic(err)
+		}
+		return
+	}
+
+	var history_recording_off_check string
+
+	QueryRow_DB(
+		db,
+		`select data from other where name = "history_recording_off"`,
+		[]any{&history_recording_off_check},
+	)
+	if history_recording_off_check != "" {
+		return
+	}
+
+	is_initial_history := mode == "add" || mode == "setting"
+	old_id_data := "0"
+	history_id_order := "desc"
+	history_id_change := 1
+	if is_initial_history {
+		old_id_data = "1"
+		history_id_order = "asc"
+		history_id_change = -1
+	}
+	QueryRow_DB(
+		db,
+		"select id from history where title = ? order by id + 0 "+history_id_order+" limit 1",
+		[]any{&old_id_data},
+		doc_name,
+	)
+	id_data := strconv.Itoa(Str_to_int(old_id_data) + history_id_change)
+
+	if !is_initial_history {
+		if id_data == "1" {
+			mode = "r1"
+		}
+
+		doc_type := Get_document_type(doc_name)
+		if doc_type != "" {
+			mode = doc_type
+		}
+	}
+
+	send = strings.ReplaceAll(send, "<", "")
+	send = strings.ReplaceAll(send, ">", "")
+
+	send = Get_slice(send, 0, 512)
+
+	if type_check != "" {
+		send = send + " (" + type_check + ")"
+	}
+
+	if !is_initial_history {
+		if mode != "user" {
+			Do_add_recent_history(db, "normal", id_data, doc_name, date)
+		}
+		Do_add_recent_history(db, mode, id_data, doc_name, date)
+
+		var document_count int
+
+		QueryRow_DB(
+			db,
+			`select count(*) from data`,
+			[]any{&document_count},
+		)
+
+		document_count_str := strconv.Itoa(document_count)
+
+		Exec_DB(
+			db,
+			`delete from other where name = "count_all_title"`,
+		)
+		Exec_DB(
+			db,
+			`insert into other (name, data, coverage) values ("count_all_title", ?, "")`,
+			document_count_str,
+		)
+
+		data_set_exist := ""
+		if mode == "delete" {
+			data_set_exist = "not_exist"
+		}
+
+		for _, setting := range []struct {
+			name  string
+			value any
+		}{
+			{name: "last_edit", value: date},
+			{name: "length", value: Get_len(data)},
+		} {
+			Exec_DB(db, `delete from data_set where doc_name = ? and set_name = ?`, doc_name, setting.name)
+			Exec_DB(db, `insert into data_set (doc_name, doc_rev, set_name, set_data) values (?, '', ?, ?)`, doc_name, setting.name, setting.value)
+		}
+
+		Exec_DB(
+			db,
+			`update data_set set doc_rev = ? where doc_name = ? and (doc_rev = '' or doc_rev = 'not_exist')`,
+			data_set_exist,
+			doc_name,
+		)
+	}
+
+	Exec_DB(
+		db,
+		`insert into history (id, title, data, date, ip, send, leng, hide, type) values (?, ?, ?, ?, ?, ?, ?, '', ?)`,
+		id_data,
+		doc_name,
+		data,
+		date,
+		ip,
+		send,
+		length,
+		mode,
+	)
+}
+
+func Do_add_recent_history(db DB_runner, mode string, id string, title string, date string) {
+	var length int
+
+	QueryRow_DB(
+		db,
+		`select count(*) from rc where type = ?`,
+		[]any{&length},
+		mode,
+	)
+	if length >= 200 {
+		var id string
+		var title string
+
+		exist := QueryRow_DB(
+			db,
+			`select id, title from rc where type = ? order by date asc limit 1`,
+			[]any{&id, &title},
+			mode,
+		)
+
+		if exist {
+			Exec_DB(
+				db,
+				`delete from rc where id = ? and title = ? and type = ?`,
+				id,
+				title,
+				mode,
+			)
+		}
+	}
+
+	Exec_DB(
+		db,
+		`insert into rc (id, title, date, type) values (?, ?, ?, ?)`,
+		id,
+		title,
+		date,
+		mode,
+	)
+}
+
+func Normalize_document_markup(markup string) string {
+	switch markup {
+	case "html", "custom":
+		return "raw"
+	default:
+		return markup
+	}
+}
+
+func Get_document_markup(db *sql.DB, doc_name string, do_type string) string {
+	markup := ""
+
+	if do_type == "document" {
+		QueryRow_DB(
+			db,
+			"select set_data from data_set where doc_name = ? and set_name = 'document_markup'",
+			[]any{&markup},
+			doc_name,
+		)
+
+		if markup == "" {
+			QueryRow_DB(
+				db,
+				"select data from other where name = 'markup'",
+				[]any{&markup},
+			)
+		}
+	}
+
+	if markup == "" || markup == "namumark_beta" {
+		markup = "namumark"
+	}
+
+	return Normalize_document_markup(markup)
+}
+
+func Get_document_is_redirect(db *sql.DB, doc_name string) bool {
+	var is_redirect string
+
+	exist := QueryRow_DB(
+		db,
+		"select distinct type from back where link = ? and type = 'redirect'",
+		[]any{&is_redirect},
+		doc_name,
+	)
+
+	return exist
+}
