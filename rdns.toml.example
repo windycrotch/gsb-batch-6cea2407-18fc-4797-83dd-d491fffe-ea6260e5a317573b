@@ -1,0 +1,84 @@
+# rDNS Configuration
+# Copy this file to /etc/rdns/rdns.toml and adjust as needed.
+
+[server]
+# "resolver" - recursive resolver / forwarder only
+# "authoritative" - authoritative server only
+# "both" - recursive resolver + authoritative
+mode = "resolver"
+user = "rdns"
+group = "rdns"
+pidfile = "/var/run/rdns/rdns.pid"
+
+[listeners]
+udp = ["0.0.0.0:53", "[::]:53"]
+tcp = ["0.0.0.0:53", "[::]:53"]
+
+# Uncomment to enable DNS-over-TLS
+# [listeners.tls]
+# addresses = ["0.0.0.0:853", "[::]:853"]
+# cert = "/etc/rdns/tls/cert.pem"
+# key = "/etc/rdns/tls/key.pem"
+
+[cache]
+max_entries = 1_000_000
+max_ttl = 86400
+min_ttl = 60
+negative_ttl = 300
+# Serve-stale (RFC 8767): when upstream resolution fails, serve expired
+# cache entries with a short TTL instead of SERVFAIL. Recovers user-facing
+# continuity during brief upstream outages.
+serve_stale = true
+stale_max_ttl = 86400       # keep expired entries usable for this long
+stale_answer_ttl = 30       # TTL sent to clients on stale answers
+
+[resolver]
+# Empty = full recursive resolution from root hints
+# Set to upstream servers for forwarder mode
+forwarders = []
+# forwarders = ["1.1.1.1", "8.8.8.8"]
+dnssec = true
+qname_minimization = true
+max_recursion_depth = 30
+# DNS64 (RFC 6147): synthesize AAAA from A records for v6-only clients
+# behind a NAT64 translator. dns64_prefix must match the translator's
+# prefix; only /96 is supported (default: the well-known 64:ff9b::/96).
+# dns64 = true
+# dns64_prefix = "64:ff9b::/96"
+
+[authoritative]
+# "zone-files" | "database" | "none"
+source = "none"
+directory = "/etc/rdns/zones"
+
+# Uncomment for PostgreSQL backend (ISP/enterprise scale)
+# [authoritative.database]
+# connection = "postgresql://rdns:password@localhost:5432/rdns"
+
+# Uncomment to enable RPZ filtering
+# [[rpz.zones]]
+# name = "rpz.local"
+# file = "/etc/rdns/rpz/blocklist.rpz"
+
+[control]
+socket = "/var/run/rdns/control.sock"
+
+[metrics]
+enabled = false
+address = "127.0.0.1:9153"
+
+[logging]
+level = "info"
+# "json" | "text"
+format = "json"
+
+[security]
+sandbox = true
+rate_limit = 1000
+
+[edns]
+# UDP payload size we advertise on OPT records. 1232 follows DNS Flag Day
+# 2020 — stay comfortably under the ~1500 B Ethernet MTU minus IPv6 + UDP
+# headers to avoid IP fragmentation. Values below 512 are clamped up to
+# 512 per RFC 6891.
+udp_payload_size = 1232

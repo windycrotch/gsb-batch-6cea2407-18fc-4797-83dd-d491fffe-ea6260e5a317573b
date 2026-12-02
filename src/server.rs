@@ -1,0 +1,351 @@
+use crate::auth::{AuthEngine, ZoneCatalog};
+use crate::cache::CacheStore;
+use crate::config::{AuthSource, Config, ServerMode};
+use crate::dnssec::DnssecValidator;
+use crate::listener;
+use crate::resolver::Resolver;
+use crate::rpz::RpzEngine;
+use crate::security::acl::RecursionAcl;
+use crate::security::rate_limit::RateLimiter;
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::signal;
+use tracing::info;
+
+pub async fn run(cfg: Config) -> anyhow::Result<()> {
+    // Install EDNS runtime before any listener or resolver starts — they
+    // read it lazily and the first read wins forever.
+    crate::protocol::edns::install_runtime(crate::protocol::edns::EdnsRuntime::from_config(
+        cfg.edns.udp_payload_size,
+    ));
+
+    // Initialize cache
+    let cache = CacheStore::new(
+        cfg.cache.max_entries,
+        cfg.cache.min_ttl,
+        cfg.cache.max_ttl,
+        cfg.cache.negative_ttl,
+    );
+    if cfg.cache.serve_stale {
+        cache.set_stale_window(cfg.cache.stale_max_ttl);
+        info!(
+            stale_max_ttl = cfg.cache.stale_max_ttl,
+            stale_answer_ttl = cfg.cache.stale_answer_ttl,
+            "Serve-stale enabled (RFC 8767)"
+        );
+    }
+
+    // Spawn cache expiry background task (sweep every 60s)
+    let _expiry_handle = cache.clone().spawn_expiry_task(Duration::from_secs(60));
+
+    // Parse forwarder addresses
+    let forwarders: Vec<SocketAddr> = cfg
+        .resolver
+        .forwarders
+        .iter()
+        .filter_map(|s| {
+            if s.contains(':') {
+                s.parse().ok()
+            } else {
+                format!("{}:53", s).parse().ok()
+            }
+        })
+        .collect();
+
+    // Create DNSSEC validator
+    let dnssec_validator = DnssecValidator::new(cfg.resolver.dnssec);
+
+    // Resolver uses the cache's stale-answer TTL regardless of whether
+    // serve-stale is on — if the cache has no stale entries, the resolver
+    // never reaches the stale-response builder.
+    let stale_answer_ttl = cfg.cache.stale_answer_ttl;
+
+    // Create resolver (used in resolver and both modes)
+    let resolver = match cfg.server.mode {
+        ServerMode::Resolver | ServerMode::Both => {
+            if cfg.resolver.forward_zones.is_empty() {
+                Some(Resolver::new(
+                    cache.clone(),
+                    forwarders,
+                    cfg.resolver.max_recursion_depth,
+                    dnssec_validator,
+                    cfg.resolver.qname_minimization,
+                    stale_answer_ttl,
+                ))
+            } else {
+                Some(Resolver::with_forward_zones(
+                    cache.clone(),
+                    forwarders,
+                    cfg.resolver.max_recursion_depth,
+                    dnssec_validator,
+                    cfg.resolver.qname_minimization,
+                    stale_answer_ttl,
+                    &cfg.resolver.forward_zones,
+                ))
+            }
+        }
+        ServerMode::Authoritative => None,
+    };
+
+    // DNS64 (RFC 6147): enable AAAA synthesis when configured. An invalid
+    // prefix logs an error and leaves DNS64 off rather than failing boot —
+    // the resolver still answers, just without synthesis.
+    let resolver = match (resolver, cfg.resolver.dns64) {
+        (Some(r), true) => match parse_dns64_prefix(&cfg.resolver.dns64_prefix) {
+            Some(prefix) => Some(r.with_dns64(prefix)),
+            None => {
+                tracing::error!(
+                    prefix = %cfg.resolver.dns64_prefix,
+                    "invalid dns64_prefix (expected an IPv6 address or addr/96); DNS64 disabled"
+                );
+                Some(r)
+            }
+        },
+        (r, _) => r,
+    };
+
+    // Create authoritative engine (used in authoritative and both modes)
+    let auth_engine = match cfg.server.mode {
+        ServerMode::Authoritative | ServerMode::Both => {
+            let catalog = ZoneCatalog::new();
+
+            match cfg.authoritative.source {
+                AuthSource::ZoneFiles => {
+                    let count = catalog.load_directory(&cfg.authoritative.directory)?;
+                    info!(zones = count, "Loaded zone files");
+                }
+                AuthSource::Database => {
+                    if let Some(ref db_cfg) = cfg.authoritative.database {
+                        info!(connection = %db_cfg.connection, "Database backend configured (enable 'postgres' feature to use)");
+                    }
+                }
+                AuthSource::None => {}
+            }
+
+            Some(AuthEngine::new(catalog))
+        }
+        ServerMode::Resolver => None,
+    };
+
+    // Create RPZ engine, attach event sink for live block streaming, then load
+    // policy zones from config.
+    let rpz_engine = RpzEngine::new();
+    let block_events = crate::rpz::BlockEvents::new();
+    rpz_engine.set_event_sink(block_events.clone());
+    for zone_cfg in &cfg.rpz.zones {
+        let zone_name = crate::protocol::name::DnsName::from_str(&zone_cfg.name)
+            .unwrap_or_else(|_| crate::protocol::name::DnsName::root());
+        match rpz_engine.load_zone_file(&zone_cfg.file, &zone_name) {
+            Ok(count) => info!(zone = %zone_cfg.name, rules = count, "RPZ zone loaded"),
+            Err(e) => tracing::error!(zone = %zone_cfg.name, error = %e, "Failed to load RPZ zone"),
+        }
+    }
+    let rpz_engine_arc = std::sync::Arc::new(rpz_engine.clone());
+
+    // Create rate limiter
+    let rate_limiter = RateLimiter::new(cfg.security.rate_limit);
+    if cfg.security.rate_limit > 0 {
+        info!(
+            rate_limit = cfg.security.rate_limit,
+            "Per-source rate limiting enforced"
+        );
+        let _cleanup_handle = rate_limiter.clone().spawn_cleanup_task();
+    }
+
+    // Create recursion ACL
+    let acl = RecursionAcl::from_cidrs(&cfg.security.allow_recursion);
+    if acl.is_configured() {
+        info!(
+            entries = cfg.security.allow_recursion.len(),
+            "Recursion ACL enforced"
+        );
+    } else {
+        tracing::warn!("No allow_recursion ACL configured — recursion is open to all sources");
+    }
+
+    let mut handles = Vec::new();
+
+    // Start UDP listeners
+    for addr in &cfg.listeners.udp {
+        let addr = *addr;
+        let resolver = resolver.clone();
+        let cache = cache.clone();
+        let auth = auth_engine.clone();
+        let rpz = rpz_engine.clone();
+        let rl = rate_limiter.clone();
+        let acl = acl.clone();
+        handles.push(tokio::spawn(async move {
+            if let Err(e) = listener::udp::serve(addr, cache, resolver, auth, rpz, rl, acl).await {
+                tracing::error!(%addr, error = %e, "UDP listener failed");
+            }
+        }));
+        info!(%addr, "UDP listener started");
+    }
+
+    // Start TCP listeners
+    for addr in &cfg.listeners.tcp {
+        let addr = *addr;
+        let ctx = listener::StreamContext {
+            cache: cache.clone(),
+            resolver: resolver.clone(),
+            auth: auth_engine.clone(),
+            rpz: rpz_engine.clone(),
+            rate_limiter: rate_limiter.clone(),
+            acl: acl.clone(),
+        };
+        handles.push(tokio::spawn(async move {
+            if let Err(e) = listener::tcp::serve(addr, ctx).await {
+                tracing::error!(%addr, error = %e, "TCP listener failed");
+            }
+        }));
+        info!(%addr, "TCP listener started");
+    }
+
+    // Start TLS listeners (DNS-over-TLS)
+    if let Some(ref tls_cfg) = cfg.listeners.tls {
+        let acceptor = listener::tls::build_tls_acceptor(&tls_cfg.cert, &tls_cfg.key)?;
+        for addr in &tls_cfg.addresses {
+            let addr = *addr;
+            let acceptor = acceptor.clone();
+            let ctx = listener::StreamContext {
+                cache: cache.clone(),
+                resolver: resolver.clone(),
+                auth: auth_engine.clone(),
+                rpz: rpz_engine.clone(),
+                rate_limiter: rate_limiter.clone(),
+                acl: acl.clone(),
+            };
+            handles.push(tokio::spawn(async move {
+                if let Err(e) = listener::tls::serve(addr, acceptor, ctx).await {
+                    tracing::error!(%addr, error = %e, "DoT listener failed");
+                }
+            }));
+            info!(%addr, "DNS-over-TLS listener started");
+        }
+    }
+
+    // Start control socket (with RPZ + block events for stats-json / watch /
+    // tail-blocks / top-blocked / reload-rpz commands).
+    {
+        let control = crate::control::ControlServer::new(cache.clone())
+            .with_rpz(rpz_engine_arc.clone())
+            .with_events(block_events.clone());
+        let socket_path = cfg.control.socket.clone();
+        handles.push(tokio::spawn(async move {
+            if let Err(e) = control.serve(&socket_path).await {
+                tracing::error!(error = %e, "Control socket failed");
+            }
+        }));
+        info!(path = %cfg.control.socket.display(), "Control socket started");
+    }
+
+    // SIGHUP handler: rebuild RPZ state from disk without restarting.
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let rpz_for_sighup = rpz_engine_arc.clone();
+        if let Ok(mut hup) = signal(SignalKind::hangup()) {
+            handles.push(tokio::spawn(async move {
+                while hup.recv().await.is_some() {
+                    match rpz_for_sighup.reload_all() {
+                        Ok(n) => info!(rules = n, "SIGHUP: RPZ reloaded"),
+                        Err(e) => tracing::error!(error = %e, "SIGHUP: RPZ reload failed"),
+                    }
+                }
+            }));
+        }
+    }
+
+    // Start Prometheus metrics endpoint
+    if cfg.metrics.enabled {
+        let addr = cfg.metrics.address;
+        let cache = cache.clone();
+        handles.push(tokio::spawn(async move {
+            if let Err(e) = crate::metrics::serve(addr, cache).await {
+                tracing::error!(%addr, error = %e, "Metrics endpoint failed");
+            }
+        }));
+        info!(addr = %cfg.metrics.address, "Prometheus metrics endpoint started");
+    }
+
+    // Write PID file
+    crate::security::privilege::write_pidfile(&cfg.server.pidfile)?;
+
+    // Drop privileges after all ports are bound
+    // When running as root, failure is fatal to avoid running the server with full privileges
+    if let Err(e) = crate::security::privilege::drop_privileges(&cfg.server.user, &cfg.server.group)
+    {
+        #[cfg(unix)]
+        if nix::unistd::Uid::effective().is_root() {
+            anyhow::bail!("Running as root but failed to drop privileges: {}", e);
+        }
+        tracing::warn!(error = %e, "Could not drop privileges (not running as root)");
+    }
+
+    // Enter platform sandbox — fatal when explicitly enabled
+    if cfg.security.sandbox {
+        crate::security::sandbox::enter_sandbox()?;
+    }
+
+    info!("rDNS ready");
+
+    shutdown_signal().await;
+    info!("Shutting down");
+
+    crate::security::privilege::remove_pidfile(&cfg.server.pidfile);
+
+    for handle in handles {
+        handle.abort();
+    }
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = signal::ctrl_c();
+    #[cfg(unix)]
+    let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
+        .expect("failed to install SIGTERM handler");
+
+    #[cfg(unix)]
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = sigterm.recv() => {},
+    }
+
+    #[cfg(not(unix))]
+    ctrl_c.await.ok();
+}
+
+/// Parse a `dns64_prefix` config value: a bare IPv6 address or `addr/96`.
+/// Only /96 is supported (RFC 6052 well-known-prefix layout).
+fn parse_dns64_prefix(s: &str) -> Option<std::net::Ipv6Addr> {
+    let (addr, len) = match s.split_once('/') {
+        Some((a, l)) => (a, l),
+        None => (s, "96"),
+    };
+    if len.trim() != "96" {
+        return None;
+    }
+    addr.trim().parse().ok()
+}
+
+#[cfg(test)]
+mod dns64_config_tests {
+    use super::parse_dns64_prefix;
+
+    #[test]
+    fn parses_valid_prefixes_and_rejects_others() {
+        assert_eq!(
+            parse_dns64_prefix("64:ff9b::/96"),
+            Some("64:ff9b::".parse().unwrap())
+        );
+        assert_eq!(
+            parse_dns64_prefix("2001:db8:2::1"),
+            Some("2001:db8:2::1".parse().unwrap())
+        );
+        assert_eq!(parse_dns64_prefix("64:ff9b::/64"), None);
+        assert_eq!(parse_dns64_prefix("not-an-ip"), None);
+        assert_eq!(parse_dns64_prefix("10.0.0.1/96"), None);
+    }
+}
