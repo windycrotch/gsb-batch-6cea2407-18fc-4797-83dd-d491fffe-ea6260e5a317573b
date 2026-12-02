@@ -73,13 +73,17 @@ func (m *DBManager) GetUserDB(email string) (*sql.DB, error) {
 		exists = true
 	}
 
-	// Open database
-	db, err := sql.Open("sqlite3", dbPath)
+	// Open database. The busy timeout makes concurrent writers (LMTP delivery,
+	// IMAP APPEND/CLOSE) wait for an active reader/writer instead of failing
+	// immediately with SQLITE_BUSY; the foreign_keys pragma is also applied to
+	// every pooled connection via the DSN.
+	db, err := sql.Open("sqlite3", dbPath+"?_busy_timeout=10000&_foreign_keys=ON")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open user database: %v", err)
 	}
 
-	// Enable foreign key constraints
+	// Enable foreign key constraints (also set via DSN above; kept for clarity
+	// and for drivers that ignore the DSN parameter).
 	if _, err = db.Exec("PRAGMA foreign_keys = ON"); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("failed to enable foreign keys: %v", err)
@@ -103,12 +107,12 @@ func (m *DBManager) GetUserDB(email string) (*sql.DB, error) {
 func (m *DBManager) initSharedDB() error {
 	sharedPath := filepath.Join(m.basePath, "shared.db")
 
-	db, err := sql.Open("sqlite3", sharedPath)
+	db, err := sql.Open("sqlite3", sharedPath+"?_busy_timeout=10000&_foreign_keys=ON")
 	if err != nil {
 		return err
 	}
 
-	// Enable foreign key constraints
+	// Enable foreign key constraints (also set via DSN above).
 	if _, err = db.Exec("PRAGMA foreign_keys = ON"); err != nil {
 		_ = db.Close()
 		return err

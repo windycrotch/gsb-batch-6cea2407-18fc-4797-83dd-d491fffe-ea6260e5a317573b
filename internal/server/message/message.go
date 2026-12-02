@@ -817,6 +817,13 @@ func HandleStore(deps ServerDeps, conn net.Conn, tag string, parts []string, sta
 		return
 	}
 
+	// A mailbox opened with EXAMINE is read-only: flag changes are permanent
+	// per-message state and must not be accepted (RFC 3501 §6.3.1).
+	if rejection := models.ReadOnlyRejection(tag, state); rejection != "" {
+		deps.SendResponse(conn, rejection)
+		return
+	}
+
 	// Parse command: STORE sequence data-item value
 	if len(parts) < 4 {
 		deps.SendResponse(conn, fmt.Sprintf("%s BAD STORE requires sequence set, data item, and value", tag))
@@ -1578,14 +1585,18 @@ func HandleExpunge(deps ServerDeps, conn net.Conn, tag string, state *models.Cli
 		return
 	}
 
+	// EXPUNGE permanently removes messages, which is forbidden in a read-only
+	// EXAMINE selection. Note that CLOSE in an EXAMINE session still completes
+	// with OK and simply skips the cleanup (handled in the selection package).
+	if rejection := models.ReadOnlyRejection(tag, state); rejection != "" {
+		deps.SendResponse(conn, rejection)
+		return
+	}
+
 	// Per RFC 3501: EXPUNGE permanently removes all messages with \Deleted flag
 	// Before returning OK, an untagged EXPUNGE response is sent for each message removed
 	// The key difference from CLOSE: EXPUNGE sends untagged responses showing which
 	// messages were deleted
-
-	// Important: Per RFC 3501, if mailbox is read-only (selected with EXAMINE),
-	// EXPUNGE should return NO
-	// TODO: Add ReadOnly field to ClientState to properly handle EXAMINE
 
 	// Get user database
 	userDB, err := deps.GetUserDB(resolveStateEmail(state))

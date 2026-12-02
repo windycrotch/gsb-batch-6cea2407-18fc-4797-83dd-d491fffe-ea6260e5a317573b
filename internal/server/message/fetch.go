@@ -30,27 +30,48 @@ func HandleFetchForUIDs(deps ServerDeps, conn net.Conn, tag string, uids []int, 
 		return
 	}
 
+	// Read one ordered view for the entire UID FETCH. Sequence numbers and
+	// flags are derived from this snapshot so every emitted response's
+	// sequence number, UID, FLAGS and body all refer to the same row, even
+	// when another connection appends or expunges concurrently.
+	rows, err := targetDB.Query(`SELECT message_id, uid, flags FROM message_mailbox
+		WHERE mailbox_id = ? ORDER BY uid ASC`, state.SelectedMailboxID)
+	if err != nil {
+		return
+	}
+	type uidViewRow struct {
+		messageID int64
+		uid       int64
+		flags     sql.NullString
+		seqNum    int
+	}
+	byUID := make(map[int64]uidViewRow)
+	pos := 0
+	for rows.Next() {
+		var r uidViewRow
+		if err := rows.Scan(&r.messageID, &r.uid, &r.flags); err != nil {
+			_ = rows.Close()
+			return
+		}
+		pos++
+		r.seqNum = pos
+		byUID[r.uid] = r
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return
+	}
+
 	for _, uid := range uids {
-		// Get message details by UID
-		var messageID int64
-		var seqNum int
-		var flags sql.NullString
-
-		err := targetDB.QueryRow(`
-			SELECT mm.message_id, mm.flags,
-				(SELECT COUNT(*) FROM message_mailbox mm2
-				 WHERE mm2.mailbox_id = mm.mailbox_id AND mm2.uid <= mm.uid) as seq_num
-			FROM message_mailbox mm
-			WHERE mm.mailbox_id = ? AND mm.uid = ?
-		`, state.SelectedMailboxID, uid).Scan(&messageID, &flags, &seqNum)
-
-		if err != nil {
-			// Non-existent UID is silently ignored
+		r, ok := byUID[int64(uid)]
+		if !ok {
+			// Non-existent UID is silently ignored per RFC 3501.
 			continue
 		}
 
-		// Process this message using the same logic as handleFetch
-		processFetchForMessage(deps, conn, messageID, int64(uid), seqNum, flags.String, items, state)
+		// Process this message using the same logic as handleFetch, with the
+		// sequence number and flags taken from the shared snapshot.
+		processFetchForMessage(deps, conn, r.messageID, r.uid, r.seqNum, r.flags.String, items, state)
 	}
 }
 
@@ -94,32 +115,30 @@ func HandleFetch(deps ServerDeps, conn net.Conn, tag string, parts []string, sta
 		items = strings.Trim(items, "()")
 	}
 
-	// Sequence sets: numbers, ranges (1:5, 1:*, *) and comma-separated lists of both.
+	// Sequence sets: numbers, ranges (1:5, 1:*, *:3) and comma-separated
+	// lists of both. Validate the syntax before sending anything so an invalid
+	// set produces a single tagged BAD with no half-built FETCH results.
 	if !sequenceSetRe.MatchString(sequence) {
 		deps.SendResponse(conn, fmt.Sprintf("%s BAD Invalid sequence set", tag))
 		return
 	}
 
-	// Without *, rows past the highest number are never used. -1 means no limit in SQLite.
-	limit := -1
-	if !strings.Contains(sequence, "*") {
-		limit = 0
-		for _, f := range strings.FieldsFunc(sequence, func(r rune) bool { return r == ',' || r == ':' }) {
-			n, _ := strconv.Atoi(f)
-			limit = max(limit, n)
-		}
-	}
-
-	// Read the mailbox once so every position comes from the same view.
+	// Read the mailbox exactly once, ordered by UID (which defines the
+	// sequence-number view). Every position in this FETCH is resolved against
+	// this same in-memory snapshot, so the sequence number, UID, FLAGS and
+	// body emitted for a row always belong to the same message. A concurrent
+	// append or expunge in another connection changes only later commands'
+	// views; it cannot shift indices or re-pair rows inside this FETCH.
 	rows, err := targetDB.Query(`SELECT message_id, uid, flags FROM message_mailbox
-		WHERE mailbox_id = ? ORDER BY uid ASC LIMIT ?`, state.SelectedMailboxID, limit)
+		WHERE mailbox_id = ? ORDER BY uid ASC`, state.SelectedMailboxID)
 	if err != nil {
 		deps.SendResponse(conn, fmt.Sprintf("%s NO Database error", tag))
 		return
 	}
 	type mailboxRow struct {
-		messageID, uid int64
-		flags          sql.NullString
+		messageID int64
+		uid       int64
+		flags     sql.NullString
 	}
 	var mailbox []mailboxRow
 	for rows.Next() {
@@ -142,7 +161,10 @@ func HandleFetch(deps ServerDeps, conn net.Conn, tag string, parts []string, sta
 		deps.SendResponse(conn, fmt.Sprintf("%s OK FETCH completed", tag))
 		return
 	}
-	// Resolve * and ranges against the rows already read, so both use the same view.
+
+	// Resolve * and ranges against the rows already read, so both use the same
+	// view. The parser clamps ranges to the snapshot and drops out-of-range
+	// single positions; an empty expansion means no requested position exists.
 	seqNums := utils.ParseSequenceSet(sequence, len(mailbox))
 	if len(seqNums) == 0 {
 		deps.SendResponse(conn, fmt.Sprintf("%s BAD Invalid sequence number", tag))
@@ -150,6 +172,11 @@ func HandleFetch(deps ServerDeps, conn net.Conn, tag string, parts []string, sta
 	}
 
 	for _, seqNum := range seqNums {
+		if seqNum < 1 || seqNum > len(mailbox) {
+			// Defensive bounds check; ParseSequenceSet only returns positions
+			// within [1, total].
+			continue
+		}
 		r := mailbox[seqNum-1]
 		processFetchForMessage(deps, conn, r.messageID, r.uid, seqNum, r.flags.String, items, state)
 	}
