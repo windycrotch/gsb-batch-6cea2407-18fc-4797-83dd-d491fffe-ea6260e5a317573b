@@ -111,16 +111,10 @@ func TestServer_HandleControl_DataConnection(t *testing.T) {
 	defer regClient.Close()
 	defer regServer.Close()
 
-	sub, secret, err := srv.registerSubdomain(regServer, "alice")
+	sub, secret, client, err := srv.registerSubdomain(regServer, "alice")
 	if err != nil {
 		t.Fatalf("failed to register subdomain: %v", err)
 	}
-
-	val, ok := srv.tunnels.Load(sub)
-	if !ok {
-		t.Fatalf("subdomain not found in tunnels map")
-	}
-	client := val.(ClientConnection)
 
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
@@ -156,16 +150,10 @@ func TestServer_HandleControl_DataConnection_RejectsInvalidSecret(t *testing.T) 
 	defer regClient.Close()
 	defer regServer.Close()
 
-	sub, _, err := srv.registerSubdomain(regServer, "alice")
+	sub, _, client, err := srv.registerSubdomain(regServer, "alice")
 	if err != nil {
 		t.Fatalf("failed to register subdomain: %v", err)
 	}
-
-	val, ok := srv.tunnels.Load(sub)
-	if !ok {
-		t.Fatalf("subdomain not found in tunnels map")
-	}
-	client := val.(ClientConnection)
 
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
@@ -253,15 +241,12 @@ func TestServer_ServeHTTP_NonHijacker(t *testing.T) {
 	defer c2.Close()
 
 	// Register subdomain
-	sub, _, err := srv.registerSubdomain(c2, "mytest")
+	_, _, client, err := srv.registerSubdomain(c2, "mytest")
 	if err != nil {
 		t.Fatalf("failed to register subdomain: %v", err)
 	}
-	val, _ := srv.tunnels.Load(sub)
-	client := val.(ClientConnection)
-
 	// Place a data connection in the client's queue so ServeHTTP doesn't block
-	client.dataConns <- c1
+	client.enqueue(c1)
 
 	// httptest.ResponseRecorder does not support hijacking, so this triggers the error branch
 	rec := httptest.NewRecorder()
@@ -283,14 +268,11 @@ func TestServer_Success(t *testing.T) {
 	defer tunnelClientConn.Close()
 
 	// Register subdomain
-	sub, _, err := srv.registerSubdomain(tunnelClientConn, "alice")
+	_, _, client, err := srv.registerSubdomain(tunnelClientConn, "alice")
 	if err != nil {
 		t.Fatalf("failed to register subdomain: %v", err)
 	}
-	val, _ := srv.tunnels.Load(sub)
-	client := val.(ClientConnection)
-
-	client.dataConns <- tunnelServerConn
+	client.enqueue(tunnelServerConn)
 
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
@@ -468,7 +450,7 @@ func TestServer_ServeHTTP_ContextCanceled(t *testing.T) {
 	defer c1.Close()
 	defer c2.Close()
 
-	sub, _, err := srv.registerSubdomain(c1, "alice")
+	sub, _, _, err := srv.registerSubdomain(c1, "alice")
 	if err != nil {
 		t.Fatalf("failed to register subdomain: %v", err)
 	}
@@ -491,24 +473,24 @@ func TestServer_MultiTenant_Routing(t *testing.T) {
 	// Setup Alice
 	aliceClient, aliceServer := net.Pipe()
 	defer aliceClient.Close()
-	_, _, err := srv.registerSubdomain(aliceClient, "alice")
+	_, _, _, err := srv.registerSubdomain(aliceClient, "alice")
 	if err != nil {
 		t.Fatalf("failed to register alice: %v", err)
 	}
 	valA, _ := srv.tunnels.Load("alice")
-	alice := valA.(ClientConnection)
-	alice.dataConns <- aliceServer
+	alice := valA.(*ClientConnection)
+	alice.enqueue(aliceServer)
 
 	// Setup Bob
 	bobClient, bobServer := net.Pipe()
 	defer bobClient.Close()
-	_, _, err = srv.registerSubdomain(bobClient, "bob")
+	_, _, _, err = srv.registerSubdomain(bobClient, "bob")
 	if err != nil {
 		t.Fatalf("failed to register bob: %v", err)
 	}
 	valB, _ := srv.tunnels.Load("bob")
-	bob := valB.(ClientConnection)
-	bob.dataConns <- bobServer
+	bob := valB.(*ClientConnection)
+	bob.enqueue(bobServer)
 
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
@@ -717,13 +699,11 @@ func TestServer_ServeHTTP_SymmetricTeardown_VisitorDisconnect(t *testing.T) {
 	defer mockLaptop.Close()
 
 	// Register "alice"
-	sub, _, err := srv.registerSubdomain(mockLaptop, "alice")
+	_, _, client, err := srv.registerSubdomain(mockLaptop, "alice")
 	if err != nil {
 		t.Fatalf("failed to register subdomain: %v", err)
 	}
-	val, _ := srv.tunnels.Load(sub)
-	client := val.(ClientConnection)
-	client.dataConns <- serverDataConn
+	client.enqueue(serverDataConn)
 
 	ts := httptest.NewServer(srv)
 	defer ts.Close()

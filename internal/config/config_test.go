@@ -65,8 +65,14 @@ func TestLoad(t *testing.T) {
 		}
 		_ = tempFile.Close()
 		// change the working dir to the temp dir so Load uses the default path
-		err = os.Chdir(tmpDir)
+		prevDir, err := os.Getwd()
 		if err != nil {
+			t.Error(err)
+		}
+		// restore before t.TempDir cleanup runs, otherwise Windows cannot
+		// remove the directory while it is the process working directory
+		t.Cleanup(func() { _ = os.Chdir(prevDir) })
+		if err := os.Chdir(tmpDir); err != nil {
 			t.Error(err)
 		}
 
@@ -109,6 +115,11 @@ func TestConfigInit(t *testing.T) {
 		defer os.Remove(tmpFile.Name())
 
 		_ = tmpFile.Close()
+		prevDir, gerr := os.Getwd()
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		t.Cleanup(func() { _ = os.Chdir(prevDir) })
 		_ = os.Chdir(tmpDir)
 
 		_, err = Init()
@@ -124,6 +135,11 @@ func TestConfigInit(t *testing.T) {
 
 	t.Run("creates config with default values", func(t *testing.T) {
 		tmpDir := t.TempDir()
+		prevDir, gerr := os.Getwd()
+		if gerr != nil {
+			t.Fatal(gerr)
+		}
+		t.Cleanup(func() { _ = os.Chdir(prevDir) })
 		_ = os.Chdir(tmpDir)
 
 		cfg, err := Init()

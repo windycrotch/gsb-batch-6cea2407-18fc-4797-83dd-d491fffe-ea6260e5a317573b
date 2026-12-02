@@ -101,6 +101,12 @@ func TestSelfHosted_Connect_ServerError(t *testing.T) {
 		}
 		defer conn.Close()
 
+		// Consume the registration request first. Closing a socket with
+		// unread data makes Windows reset the connection, which can destroy
+		// the response before the client reads it.
+		var req protocol.TunnelRequest
+		_ = json.NewDecoder(conn).Decode(&req)
+
 		resp := protocol.TunnelResponse{
 			Error: "subdomain already taken",
 		}
@@ -188,7 +194,16 @@ func TestSelfHosted_ConcurrentCloseAndGetters(t *testing.T) {
 	defer c2.Close()
 
 	p := NewSelfHosted("localhost:7890", "example")
-	p.conn = c1
+	sessCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p.session = &session{
+		provider:  p,
+		conn:      c1,
+		subdomain: "example",
+		ctx:       sessCtx,
+		cancel:    cancel,
+		dataConns: make(map[net.Conn]struct{}),
+	}
 	p.connected = true
 	p.publicURL = "http://test.example.com"
 

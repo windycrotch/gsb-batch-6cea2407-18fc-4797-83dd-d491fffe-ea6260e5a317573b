@@ -28,26 +28,102 @@ type Server struct {
 	token             string        // auth token required for tunnel registry(optional)
 	controlTimeout    time.Duration // after this duration of no client activity, connection is closed
 	handshakeTimeout  time.Duration
+	dataConnTimeout   time.Duration // how long a public request waits for a data connection
 	maxHandshakeBytes int
-	tunnels           sync.Map
+	tunnels           sync.Map // subdomain -> *ClientConnection
 	controlListener   net.Listener
 	publicListener    net.Listener
 	ready             chan struct{}
+	stopOnce          sync.Once
 }
 
 const (
 	defaultDataConnBuffer   = 10
 	defaultControlTimeout   = 60 * time.Second // after this duration of no client activity, connection is closed
 	defaultHandshakeTimeout = 5 * time.Second
+	defaultDataConnTimeout  = 5 * time.Second
 	maxHandshakeBytes       = 4 * 1024 // 4kb max handshake
 )
 
-// ClientConnection represents a connected client
+// ClientConnection represents a connected client (one tunnel session).
+//
+// The channel and state pointer are shared by every copy of the struct, so the
+// session can be located through the tunnels map and cleaned up from any
+// goroutine without racing with concurrent data-connection registration.
 type ClientConnection struct {
 	conn          net.Conn
 	subdomain     string
 	dataConns     chan net.Conn
 	sessionSecret string
+	state         *sessionState
+}
+
+// sessionState holds the mutable, concurrency-safe part of a session.
+type sessionState struct {
+	mu     sync.Mutex
+	closed bool
+	done   chan struct{} // closed exactly once when the session is released
+}
+
+func newClientConnection(conn net.Conn, subdomain, secret string) *ClientConnection {
+	return &ClientConnection{
+		conn:          conn,
+		subdomain:     subdomain,
+		dataConns:     make(chan net.Conn, defaultDataConnBuffer),
+		sessionSecret: secret,
+		state:         &sessionState{done: make(chan struct{})},
+	}
+}
+
+// enqueue parks a data connection in the session's queue. It reports false if
+// the session has already been released or the queue is full; in either case
+// the caller must close the connection.
+func (c *ClientConnection) enqueue(conn net.Conn) bool {
+	st := c.state
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.closed {
+		return false
+	}
+	select {
+	case c.dataConns <- conn:
+		return true
+	default:
+		return false
+	}
+}
+
+// close releases the session: it marks the session closed, wakes waiters and
+// closes every data connection that is still waiting in the queue, including
+// the control connection itself. It is safe to call multiple times.
+func (c *ClientConnection) close() {
+	st := c.state
+	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
+		return
+	}
+	st.closed = true
+	close(st.done)
+
+	var pending []net.Conn
+	for {
+		select {
+		case conn := <-c.dataConns:
+			if conn != nil {
+				pending = append(pending, conn)
+			}
+		default:
+			st.mu.Unlock()
+			for _, conn := range pending {
+				_ = conn.Close()
+			}
+			if c.conn != nil {
+				_ = c.conn.Close()
+			}
+			return
+		}
+	}
 }
 
 // NewServer creates a new server.
@@ -58,6 +134,7 @@ func NewServer(domain string, controlPort, publicPort int) *Server {
 		publicPort:        publicPort,
 		controlTimeout:    defaultControlTimeout,
 		handshakeTimeout:  defaultHandshakeTimeout,
+		dataConnTimeout:   defaultDataConnTimeout,
 		maxHandshakeBytes: maxHandshakeBytes,
 		ready:             make(chan struct{}), // Used by Listeners to signal readiness.
 	}
@@ -109,28 +186,23 @@ func generateSessionSecret() (string, error) {
 // registerSubdomain reserves a custom or random subdomain for a new client.
 // It initializes the ClientConnection with a dedicated dataConns buffer
 // and registers it in the tunnels map.
-func (s *Server) registerSubdomain(conn net.Conn, requested string) (string, string, error) {
+func (s *Server) registerSubdomain(conn net.Conn, requested string) (string, string, *ClientConnection, error) {
 	secret, err := generateSessionSecret()
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 
 	subdomain := strings.ToLower(strings.TrimSpace(requested))
 	if subdomain != "" {
 		if err := ValidateSubdomain(subdomain); err != nil {
-			return "", "", err
+			return "", "", nil, err
 		}
 
-		client := ClientConnection{
-			conn:          conn,
-			subdomain:     subdomain,
-			dataConns:     make(chan net.Conn, defaultDataConnBuffer),
-			sessionSecret: secret,
-		}
+		client := newClientConnection(conn, subdomain, secret)
 		if _, loaded := s.tunnels.LoadOrStore(subdomain, client); loaded {
-			return "", "", fmt.Errorf("subdomain '%s' is already in use", subdomain)
+			return "", "", nil, fmt.Errorf("subdomain '%s' is already in use", subdomain)
 		}
-		return subdomain, secret, nil
+		return subdomain, secret, client, nil
 	}
 
 	// generate random subdomain, retry 5 times in case of collision
@@ -138,20 +210,24 @@ func (s *Server) registerSubdomain(conn net.Conn, requested string) (string, str
 	for range 5 {
 		sub, err := GenerateReadableSubdomain()
 		if err != nil {
-			return "", "", err
+			return "", "", nil, err
 		}
-		client := ClientConnection{
-			conn:          conn,
-			subdomain:     sub,
-			dataConns:     make(chan net.Conn, defaultDataConnBuffer),
-			sessionSecret: secret,
-		}
+		client := newClientConnection(conn, sub, secret)
 		if _, loaded := s.tunnels.LoadOrStore(sub, client); !loaded {
-			return sub, secret, nil
+			return sub, secret, client, nil
 		}
 	}
 
-	return "", "", fmt.Errorf("failed to generate unique subdomain")
+	return "", "", nil, fmt.Errorf("failed to generate unique subdomain")
+}
+
+// releaseSession removes the session from the registry (only if the map still
+// points to this exact session) and closes all of its remaining resources.
+func (s *Server) releaseSession(client *ClientConnection) {
+	if val, ok := s.tunnels.Load(client.subdomain); ok && val == client {
+		s.tunnels.Delete(client.subdomain)
+	}
+	client.close()
 }
 
 // handleControlConnection processes an incoming client socket.
@@ -181,7 +257,7 @@ func (s *Server) handleControlConnection(conn net.Conn) {
 			return
 		}
 
-		client := val.(ClientConnection)
+		client := val.(*ClientConnection)
 
 		// Verify that this data socket holds the secret for his tunnel
 		if subtle.ConstantTimeCompare([]byte(req.SessionSecret), []byte(client.sessionSecret)) != 1 {
@@ -189,13 +265,13 @@ func (s *Server) handleControlConnection(conn net.Conn) {
 			return
 		}
 
-		select {
-		case client.dataConns <- conn:
-			return // Parked in tenant's pool
-		default:
-			conn.Close() // Buffer full (10 sockets already waiting), drop excess
-			return
+		// Park in the session's queue. enqueue rejects late sockets once the
+		// session has been released, so a stale client can never inject a
+		// connection into a newer session.
+		if !client.enqueue(conn) {
+			conn.Close()
 		}
+		return
 	}
 
 	if s.token != "" {
@@ -209,14 +285,17 @@ func (s *Server) handleControlConnection(conn net.Conn) {
 	}
 
 	// Phase 2: Control socket - register new tunnel
-	subdomain, sessionSecret, err := s.registerSubdomain(conn, req.Subdomain)
+	subdomain, sessionSecret, client, err := s.registerSubdomain(conn, req.Subdomain)
 	if err != nil {
 		_ = json.NewEncoder(conn).Encode(protocol.TunnelResponse{Error: err.Error()})
 		conn.Close()
 		return
 	}
 
-	defer s.tunnels.Delete(subdomain) // cleanup when connection closes/done
+	// Releasing the session removes the subdomain from the registry and closes
+	// every data connection that was never claimed by a public request, so a
+	// crashed/timed-out client cannot leave state behind for a newer session.
+	defer s.releaseSession(client)
 
 	// 4. Send Response
 	publicURL := fmt.Sprintf("http://%s.%s:%d", subdomain, s.domain, s.publicPort)
@@ -315,20 +394,40 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "502 Bad Gateway", http.StatusBadGateway)
 		return
 	}
-	client := val.(ClientConnection)
+	client := val.(*ClientConnection)
 	var dataConn net.Conn
+
+	// Wait a bounded amount of time for a data connection. If the session is
+	// released while we wait (control connection lost, heartbeat timeout or
+	// server stop), abort immediately instead of hanging until the timeout.
+	timer := time.NewTimer(s.dataConnTimeout)
+	defer timer.Stop()
 
 	select {
 	case dataConn = <-client.dataConns:
 		// got one
-	case <-time.After(5 * time.Second):
+	case <-client.state.done:
+		http.Error(w, "502 Bad Gateway", http.StatusBadGateway)
+		return
+	case <-timer.C:
 		http.Error(w, "504 Gateway Timeout", http.StatusGatewayTimeout)
 		return
 	case <-r.Context().Done():
 		return
 	}
 
+	// The data connection is consumed by this request only. Whether the proxy
+	// finishes normally or the visitor hangs up mid-stream, closing it here
+	// means it can never be handed to a later request.
 	defer dataConn.Close()
+
+	// A socket parked by a session that has since been released must never be
+	// used, and the request must not be served by a session that no longer
+	// owns the subdomain.
+	if current, ok := s.tunnels.Load(subdomain); !ok || current != val {
+		http.Error(w, "502 Bad Gateway", http.StatusBadGateway)
+		return
+	}
 
 	// Hijack the underlying TCP connection from net/http.
 	//
@@ -433,15 +532,33 @@ func (s *Server) Ready() <-chan struct{} {
 	return s.ready
 }
 
-// Stop gracefully shuts down the server.
+// Stop gracefully shuts down the server. Every registered session is released:
+// its subdomain is unregistered and all queued data connections are closed,
+// which also unblocks public requests that are waiting for a data connection.
 func (s *Server) Stop() error {
-	if s.controlListener != nil {
-		s.controlListener.Close()
-	}
-	if s.publicListener != nil {
-		s.publicListener.Close()
-	}
-	return nil
+	var err error
+	s.stopOnce.Do(func() {
+		if s.controlListener != nil {
+			if cerr := s.controlListener.Close(); cerr != nil && !errors.Is(cerr, net.ErrClosed) {
+				err = cerr
+			}
+		}
+		if s.publicListener != nil {
+			if cerr := s.publicListener.Close(); cerr != nil && !errors.Is(cerr, net.ErrClosed) {
+				err = cerr
+			}
+		}
+
+		s.tunnels.Range(func(key, value any) bool {
+			if client, ok := value.(*ClientConnection); ok {
+				s.releaseSession(client)
+			} else {
+				s.tunnels.Delete(key)
+			}
+			return true
+		})
+	})
+	return err
 }
 
 // ControlAddr returns the address of the control plane.
@@ -460,4 +577,10 @@ func (s *Server) SetControlTimeout(d time.Duration) {
 // SetHandshakeTimeout sets the handshake timeout.
 func (s *Server) SetHandshakeTimeout(d time.Duration) {
 	s.handshakeTimeout = d
+}
+
+// SetDataConnTimeout sets how long a public request waits for a data connection
+// before answering 504 Gateway Timeout.
+func (s *Server) SetDataConnTimeout(d time.Duration) {
+	s.dataConnTimeout = d
 }
