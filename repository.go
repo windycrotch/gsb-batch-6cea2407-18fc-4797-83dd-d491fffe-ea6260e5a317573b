@@ -219,35 +219,117 @@ func saveJobExecution(execution *JobExecution) BatchError {
 		}
 		execution.Version = 1
 	} else {
+		// Guard against stale writers: the row may have been changed by a
+		// concurrent stop request (version bump + STOPPING/STOPPED) or by a
+		// newer execution. Re-read the current row and enforce the state
+		// machine instead of blindly overwriting it with an in-memory status.
+		storeExecution, qErr := findJobExecution(execution.JobExecutionId)
+		if qErr != nil {
+			return qErr
+		}
+		if storeExecution == nil {
+			return NewBatchError(ErrCodeDbFail, "job execution no longer exists in db, job_execution_id:%v", execution.JobExecutionId)
+		}
+		if !storeExecution.JobStatus.CanTransitionTo(execution.JobStatus) {
+			//Keep the local object aligned with the durable terminal state so
+			//that subsequent in-process logic cannot resurrect it either.
+			execution.JobStatus = storeExecution.JobStatus
+			execution.Version = storeExecution.Version
+			return NewBatchError(ErrCodeIllegalState, "job execution status:%v is terminal/stopping and cannot be changed to:%v, job_execution_id:%v", storeExecution.JobStatus, execution.JobStatus, execution.JobExecutionId)
+		}
 		buff.WriteString("UPDATE BATCH_JOB_EXECUTION SET STATUS=?, START_TIME=?, END_TIME=?, EXIT_CODE=?, EXIT_MESSAGE=?, LAST_UPDATED=?, VERSION=? WHERE JOB_EXECUTION_ID=? AND VERSION=?")
 		failMsg := ""
 		if execution.FailError != nil {
 			failMsg = execution.FailError.StackTrace()
 		}
-		args = append(args, execution.JobStatus, execution.StartTime, execution.EndTime, execution.JobStatus, failMsg, time.Now(), execution.Version+1, execution.JobExecutionId, execution.Version)
+		args = append(args, execution.JobStatus, execution.StartTime, execution.EndTime, execution.JobStatus, failMsg, time.Now(), storeExecution.Version+1, execution.JobExecutionId, storeExecution.Version)
 		res, err := db.Exec(buff.String(), args...)
 		if err != nil {
 			return NewBatchError(ErrCodeDbFail, "update job execution failed", err)
 		}
 		rowsAffected, _ := res.RowsAffected()
 		if rowsAffected <= 0 {
-			return NewBatchError(ErrCodeDbFail, "no job execution in db was updated, job_execution_id:%v version:%v", execution.JobExecutionId, execution.Version)
+			return NewBatchError(ErrCodeConcurrency, "no job execution in db was updated, job_execution_id:%v version:%v", execution.JobExecutionId, storeExecution.Version)
 		}
-		execution.Version += 1
+		execution.Version = storeExecution.Version + 1
 	}
 	return nil
 }
 
+//requestJobStop atomically flips a running job execution to STOPPING.
+//The conditional UPDATE (status must currently be STARTING or STARTED) makes
+//the decision and the write a single atomic operation, which is what keeps
+//stop and a concurrent step/job save consistent under concurrency.
+//It returns ErrCodeIllegalState when there is no running execution to stop:
+//the job has already ended (STOPPED/COMPLETED/FAILED/UNKNOWN), a stop is
+//already in progress (STOPPING), or no execution exists at all.
+func requestJobStop(execution *JobExecution) BatchError {
+	res, err := db.Exec("UPDATE BATCH_JOB_EXECUTION SET STATUS=?, END_TIME=?, LAST_UPDATED=?, VERSION=VERSION+1 WHERE JOB_EXECUTION_ID=? AND STATUS IN (?, ?)",
+		string(status.STOPPING), time.Now(), time.Now(), execution.JobExecutionId, string(status.STARTING), string(status.STARTED))
+	if err != nil {
+		return NewBatchError(ErrCodeDbFail, "request job stop failed", err)
+	}
+	rowsAffected, _ := res.RowsAffected()
+	if rowsAffected <= 0 {
+		storeExecution, qErr := findJobExecution(execution.JobExecutionId)
+		if qErr != nil {
+			return qErr
+		}
+		if storeExecution == nil {
+			return NewBatchError(ErrCodeIllegalState, "can not find job execution with id:%v to stop", execution.JobExecutionId)
+		}
+		return NewBatchError(ErrCodeIllegalState, "job execution is not running and can not be stopped, job_execution_id:%v, current status:%v", execution.JobExecutionId, storeExecution.JobStatus)
+	}
+	//Synchronize the in-memory copy with the durable stop marker.
+	execution.JobStatus = status.STOPPING
+	execution.EndTime = time.Now()
+	execution.Version += 1
+	return nil
+}
+
+//markJobStopped is used by the running job loop once it observes the stop
+//marker, to converge the durable status to the final STOPPED state.
+func markJobStopped(execution *JobExecution) BatchError {
+	res, err := db.Exec("UPDATE BATCH_JOB_EXECUTION SET STATUS=?, END_TIME=?, EXIT_CODE=?, LAST_UPDATED=?, VERSION=VERSION+1 WHERE JOB_EXECUTION_ID=? AND STATUS IN (?, ?)",
+		string(status.STOPPED), time.Now(), string(status.STOPPED), time.Now(), execution.JobExecutionId, string(status.STARTING), string(status.STOPPING))
+	if err != nil {
+		return NewBatchError(ErrCodeDbFail, "mark job stopped failed", err)
+	}
+	rowsAffected, _ := res.RowsAffected()
+	if rowsAffected <= 0 {
+		storeExecution, qErr := findJobExecution(execution.JobExecutionId)
+		if qErr != nil {
+			return qErr
+		}
+		if storeExecution != nil && storeExecution.JobStatus.IsTerminal() {
+			execution.JobStatus = storeExecution.JobStatus
+			execution.Version = storeExecution.Version
+			return nil
+		}
+		return NewBatchError(ErrCodeConcurrency, "failed to mark job stopped, job_execution_id:%v", execution.JobExecutionId)
+	}
+	execution.JobStatus = status.STOPPED
+	execution.EndTime = time.Now()
+	execution.Version += 1
+	return nil
+}
+
+//checkJobStopping reads the durable job execution status directly. A stop
+//request (STOPPING) or the converged STOPPED state must always interrupt the
+//running step, regardless of how the in-memory version numbers line up.
 func checkJobStopping(execution *JobExecution) (bool, BatchError) {
 	storeExecution, err := findJobExecution(execution.JobExecutionId)
 	if err != nil || storeExecution == nil {
 		return false, err
 	}
-	stoppping := storeExecution.Version != execution.Version && storeExecution.JobStatus == status.STOPPING
-	if stoppping {
+	stopping := storeExecution.JobStatus == status.STOPPING || storeExecution.JobStatus == status.STOPPED
+	if stopping {
+		//Refresh the in-memory version/status so later writes use the current
+		//durable row instead of fighting over a stale version.
 		execution.Version = storeExecution.Version
+		execution.JobStatus = storeExecution.JobStatus
 	}
-	return stoppping, nil
+	return stopping, nil
 }
 
 func findStepExecutionsByJobExecution(jobExecutionId int64) ([]*StepExecution, BatchError) {
@@ -377,6 +459,19 @@ func saveStepExecution(ctx context.Context, execution *StepExecution) BatchError
 			return err
 		}
 		execution.StepContextId = stepContext.StepContextId
+	} else {
+		//Persist the (possibly updated) shared step context on every save so
+		//that a restart always resumes from the latest committed position.
+		stepCtxJson, _ := util.JsonString(execution.StepContext)
+		if err := saveStepContexts(&batchStepContext{
+			StepContextId: execution.StepContextId,
+			JobInstanceId: execution.JobExecution.JobInstanceId,
+			StepName:      execution.StepName,
+			StepContext:   &stepCtxJson,
+			CreateTime:    execution.CreateTime,
+		}); err != nil {
+			return err
+		}
 	}
 	//2. save step execution
 	if execution.StepExecutionId == 0 {
@@ -403,13 +498,28 @@ func saveStepExecution(ctx context.Context, execution *StepExecution) BatchError
 		}
 		execution.Version = 1
 	} else {
+		//Re-read the durable row before writing: a concurrent stop or a
+		//newer (restart) execution may have advanced the state machine. A
+		//terminal/stopping row must never be overwritten with STARTED again.
+		storeStep, qErr := findStepExecutionById(execution.StepExecutionId)
+		if qErr != nil {
+			return qErr
+		}
+		if storeStep == nil {
+			return NewBatchError(ErrCodeDbFail, "step execution no longer exists in db, step_execution_id:%v", execution.StepExecutionId)
+		}
+		if !storeStep.StepStatus.CanTransitionTo(execution.StepStatus) {
+			execution.StepStatus = storeStep.StepStatus
+			execution.Version = storeStep.Version
+			return NewBatchError(ErrCodeIllegalState, "step execution status:%v is terminal/stopping and cannot be changed to:%v, step_execution_id:%v", storeStep.StepStatus, execution.StepStatus, execution.StepExecutionId)
+		}
 		executionCtxStr, _ := util.JsonString(execution.StepExecutionContext)
 		buff.WriteString("UPDATE BATCH_STEP_EXECUTION SET STATUS=?, COMMIT_COUNT=?, READ_COUNT=?, FILTER_COUNT=?, WRITE_COUNT=?, READ_SKIP_COUNT=?, WRITE_SKIP_COUNT=?, PROCESS_SKIP_COUNT=?, ROLLBACK_COUNT=?, EXECUTION_CONTEXT=?, STEP_CONTEXT_ID=?, EXIT_CODE=?, EXIT_MESSAGE=?, START_TIME=?, END_TIME=?, LAST_UPDATED=?, VERSION=? WHERE STEP_EXECUTION_ID=? AND VERSION=?")
 		failMsg := ""
 		if execution.FailError != nil {
 			failMsg = execution.FailError.StackTrace()
 		}
-		args = append(args, execution.StepStatus, execution.CommitCount, execution.ReadCount, execution.FilterCount, execution.WriteCount, execution.ReadSkipCount, execution.WriteSkipCount, execution.ProcessSkipCount, execution.RollbackCount, executionCtxStr, execution.StepContextId, execution.StepStatus, failMsg, execution.StartTime, execution.EndTime, time.Now(), execution.Version+1, execution.StepExecutionId, execution.Version)
+		args = append(args, execution.StepStatus, execution.CommitCount, execution.ReadCount, execution.FilterCount, execution.WriteCount, execution.ReadSkipCount, execution.WriteSkipCount, execution.ProcessSkipCount, execution.RollbackCount, executionCtxStr, execution.StepContextId, execution.StepStatus, failMsg, execution.StartTime, execution.EndTime, time.Now(), storeStep.Version+1, execution.StepExecutionId, storeStep.Version)
 
 		res, err := db.Exec(buff.String(), args...)
 		if err != nil {
@@ -417,9 +527,9 @@ func saveStepExecution(ctx context.Context, execution *StepExecution) BatchError
 		}
 		rowsAffected, _ := res.RowsAffected()
 		if rowsAffected <= 0 {
-			return NewBatchError(ErrCodeConcurrency, "no step execution in db was updated, step_execution_id:%v version:%v", execution.StepExecutionId, execution.Version)
+			return NewBatchError(ErrCodeConcurrency, "no step execution in db was updated, step_execution_id:%v version:%v", execution.StepExecutionId, storeStep.Version)
 		}
-		execution.Version += 1
+		execution.Version = storeStep.Version + 1
 	}
 	//3. check job status
 	stopping, err := checkJobStopping(execution.JobExecution)
@@ -428,22 +538,56 @@ func saveStepExecution(ctx context.Context, execution *StepExecution) BatchError
 	}
 	if stopping && execution.StepStatus != status.STOPPED {
 		if execution.StepStatus == status.STARTING || execution.StepStatus == status.STARTED {
-			oldStatus := execution.StepStatus
-			execution.StepStatus = status.STOPPED
-			execution.EndTime = time.Now()
-			err = updateStepStatus(execution)
-			i := 0
-			for err != nil && i < 3 {
-				err = updateStepStatus(execution)
-				logger.Warn(ctx, "update step status to STOPPED failed for %d times, step:%v, err:%v", i, execution.StepName, err)
-			}
-			if err != nil {
-				execution.StepStatus = oldStatus
-				logger.Error(ctx, "update step status to STOPPED failed, step:%v, err:%v", execution.StepName, err)
+			//Converge the step itself to STOPPED with an atomic conditional
+			//update: the row must still be in a running status, so a late
+			//chunk save can never flip an already-stopped step back.
+			if e := markStepStopped(execution); e != nil {
+				logger.Error(ctx, "update step status to STOPPED failed, step:%v, err:%v", execution.StepName, e)
 			}
 		}
 		return NewBatchError(ErrCodeStop, "the job is stopped")
 	}
+	return nil
+}
+
+//findStepExecutionById loads a single step execution row by primary key.
+func findStepExecutionById(stepExecutionId int64) (*StepExecution, BatchError) {
+	rows, err := db.Query("SELECT STEP_EXECUTION_ID, STEP_NAME, JOB_EXECUTION_ID, JOB_INSTANCE_ID, JOB_NAME, CREATE_TIME, START_TIME, END_TIME, STATUS, COMMIT_COUNT, READ_COUNT, FILTER_COUNT, WRITE_COUNT, READ_SKIP_COUNT, WRITE_SKIP_COUNT, PROCESS_SKIP_COUNT, ROLLBACK_COUNT, EXECUTION_CONTEXT, EXIT_CODE, EXIT_MESSAGE, LAST_UPDATED, VERSION FROM BATCH_STEP_EXECUTION WHERE STEP_EXECUTION_ID=?", stepExecutionId)
+	if err != nil {
+		return nil, NewBatchError(ErrCodeDbFail, "query step execution from db failed", err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		return extractStepExecution(rows)
+	}
+	return nil, nil
+}
+
+//markStepStopped atomically transitions a running step execution row to
+//STOPPED. The WHERE clause restricts the update to STARTING/STARTED rows,
+//which makes the terminal state stable: no subsequent save can resurrect it.
+func markStepStopped(execution *StepExecution) BatchError {
+	res, err := db.Exec("UPDATE BATCH_STEP_EXECUTION SET STATUS=?, END_TIME=?, EXIT_CODE=?, LAST_UPDATED=?, VERSION=VERSION+1 WHERE STEP_EXECUTION_ID=? AND STATUS IN (?, ?)",
+		string(status.STOPPED), time.Now(), string(status.STOPPED), time.Now(), execution.StepExecutionId, string(status.STARTING), string(status.STARTED))
+	if err != nil {
+		return NewBatchError(ErrCodeDbFail, "update step status to STOPPED failed", err)
+	}
+	rowsAffected, _ := res.RowsAffected()
+	if rowsAffected <= 0 {
+		storeStep, qErr := findStepExecutionById(execution.StepExecutionId)
+		if qErr != nil {
+			return qErr
+		}
+		if storeStep != nil && storeStep.StepStatus.IsTerminal() {
+			execution.StepStatus = storeStep.StepStatus
+			execution.Version = storeStep.Version
+			return nil
+		}
+		return NewBatchError(ErrCodeConcurrency, "failed to mark step stopped, step_execution_id:%v", execution.StepExecutionId)
+	}
+	execution.StepStatus = status.STOPPED
+	execution.EndTime = time.Now()
+	execution.Version += 1
 	return nil
 }
 
@@ -459,7 +603,7 @@ func updateStepStatus(execution *StepExecution) BatchError {
 	}
 	rowsAffected, _ := res.RowsAffected()
 	if rowsAffected <= 0 {
-		return NewBatchError(ErrCodeDbFail, "no step execution in db was updated, step_execution_id:%v, version:%v", execution.StepContextId, execution.Version)
+		return NewBatchError(ErrCodeDbFail, "no step execution in db was updated, step_execution_id:%v, version:%v", execution.StepExecutionId, execution.Version)
 	}
 	execution.Version += 1
 	return nil
@@ -501,8 +645,26 @@ func saveStepContexts(stepCtx *batchStepContext) BatchError {
 		if er == nil {
 			stepCtx.StepContextId = id
 		}
-		buff.Reset()
-		args = args[0:0]
+	} else {
+		//Restarted step executions share the same BATCH_STEP_CONTEXT row
+		//(unique on JOB_INSTANCE_ID + STEP_NAME); persist the carried-over
+		//context instead of silently dropping updates.
+		res, err := db.Exec("UPDATE BATCH_STEP_CONTEXT SET STEP_CONTEXT=? WHERE STEP_CONTEXT_ID=?", stepCtx.StepContext, stepCtx.StepContextId)
+		if err != nil {
+			return NewBatchError(ErrCodeDbFail, "update step context to db failed", err)
+		}
+		if rows, _ := res.RowsAffected(); rows == 0 {
+			//MySQL reports rows *changed*, not rows *matched*: an identical
+			//payload legitimately affects 0 rows. Only fail when the row is
+			//actually gone.
+			existing, e := findStepContext(stepCtx.JobInstanceId, stepCtx.StepName)
+			if e != nil {
+				return e
+			}
+			if existing == nil || existing.StepContextId != stepCtx.StepContextId {
+				return NewBatchError(ErrCodeConcurrency, "step context no longer exists, step_context_id:%v", stepCtx.StepContextId)
+			}
+		}
 	}
 	return nil
 }

@@ -65,6 +65,10 @@ func doStart(ctx context.Context, jobName string, params string, async bool) (in
 		if jobExecution != nil {
 			lastExecution := jobExecution
 			jobStatus := lastExecution.JobStatus
+			//Serialize restart against a still-finishing previous execution.
+			//STOPPING is included on purpose: restart must wait until the old
+			//run has converged to STOPPED, otherwise two executions could own
+			//the same step context and overwrite each other's counters.
 			if jobStatus == status.STARTING || jobStatus == status.STARTED || jobStatus == status.STOPPING || jobStatus == status.UNKNOWN {
 				logger.Error(ctx, "the job is in executing or exit from last execution abnormally, can not restart, jobName:%v, status:%v", jobName, jobStatus)
 				return -1, errors.Errorf("the job is in executing or exit from last execution abnormally, can not restart, jobName:%v, status:%v", jobName, jobStatus)
@@ -79,6 +83,13 @@ func doStart(ctx context.Context, jobName string, params string, async bool) (in
 				if stepExecution.StepStatus == status.UNKNOWN {
 					logger.Error(ctx, "can not restart a job that has step with unknown status, job:%v step:%v", jobName, stepExecution.StepName)
 					return -1, errors.Errorf("can not restart a job that has step with unknown status, job:%v step:%v", jobName, stepExecution.StepName)
+				}
+				//Defensive: no step of the previous run may still be active,
+				//otherwise the new execution could resume a position that the
+				//old one is still writing.
+				if stepExecution.StepStatus.IsRunning() {
+					logger.Error(ctx, "can not restart a job that has a step still in progress, job:%v step:%v status:%v", jobName, stepExecution.StepName, stepExecution.StepStatus)
+					return -1, errors.Errorf("can not restart a job that has a step still in progress, job:%v step:%v status:%v", jobName, stepExecution.StepName, stepExecution.StepStatus)
 				}
 			}
 		}
@@ -131,38 +142,44 @@ func parseJobParams(params string) (map[string]interface{}, error) {
 }
 
 // Stop terminates a running job identified by either job name or execution ID.
-// Returns an error if the job cannot be stopped or doesn't exist.
+// A stop is only accepted when the target execution is actually running
+// (STARTING/STARTED). Stopping an already finished job (STOPPED/COMPLETED/
+// FAILED/UNKNOWN), repeating a stop while it is STOPPING, or stopping a job
+// that has never run returns an explicit error instead of silently
+// succeeding.
 func Stop(ctx context.Context, jobId interface{}) error {
 	switch id := jobId.(type) {
 	case string:
-		if job, ok := jobRegistry[id]; ok {
-			//find executions by jobName, then stop
-			jobInstance, err := findLastJobInstanceByName(job.Name())
-			if err != nil {
-				logger.Error(ctx, "find last JobInstance error, jobName:%v, err:%v", job.Name(), err)
-				return err
-			}
-			if jobInstance != nil {
-				execution, err := findLastJobExecutionByInstance(jobInstance)
-				if err != nil {
-					logger.Error(ctx, "find last JobExecution error, jobName:%v, jobInstanceId:%v, err:%v", job.Name(), jobInstance.JobInstanceId, err)
-					return err
-				}
-				if execution != nil && execution.JobStatus == status.STARTING || execution.JobStatus == status.STARTED {
-					logger.Info(ctx, "job will be stopped, jobName:%v, jobExecutionId:%v", job.Name(), execution.JobExecutionId)
-					return job.Stop(ctx, execution)
-				} else {
-					logger.Error(ctx, "there is no running job instance with name:%v to stop", id)
-					return errors.Errorf("there is no running job instance with name:%v to stop", id)
-				}
-			} else {
-				logger.Error(ctx, "there is no running job instance with name:%v to stop", id)
-				return errors.Errorf("there is no running job instance with name:%v to stop", id)
-			}
-		} else {
+		job, ok := jobRegistry[id]
+		if !ok {
 			logger.Error(ctx, "can not find job with name:%v", id)
 			return errors.Errorf("can not find job with name:%v", id)
 		}
+		//find executions by jobName, then stop
+		jobInstance, err := findLastJobInstanceByName(job.Name())
+		if err != nil {
+			logger.Error(ctx, "find last JobInstance error, jobName:%v, err:%v", job.Name(), err)
+			return err
+		}
+		if jobInstance == nil {
+			logger.Error(ctx, "there is no job instance with name:%v to stop", id)
+			return errors.Errorf("there is no job instance with name:%v to stop", id)
+		}
+		execution, err := findLastJobExecutionByInstance(jobInstance)
+		if err != nil {
+			logger.Error(ctx, "find last JobExecution error, jobName:%v, jobInstanceId:%v, err:%v", job.Name(), jobInstance.JobInstanceId, err)
+			return err
+		}
+		if execution == nil {
+			logger.Error(ctx, "there is no job execution with name:%v to stop", id)
+			return errors.Errorf("there is no job execution with name:%v to stop", id)
+		}
+		if !execution.JobStatus.IsStoppable() {
+			logger.Error(ctx, "job execution is not running, can not stop, jobName:%v, jobExecutionId:%v, status:%v", id, execution.JobExecutionId, execution.JobStatus)
+			return errors.Errorf("job execution is not running and can not be stopped, jobName:%v, jobExecutionId:%v, status:%v", id, execution.JobExecutionId, execution.JobStatus)
+		}
+		logger.Info(ctx, "job will be stopped, jobName:%v, jobExecutionId:%v", job.Name(), execution.JobExecutionId)
+		return toStdError(job.Stop(ctx, execution))
 	case int64:
 		//find executions by execution id, if found then stop
 		execution, err := findJobExecution(id)
@@ -174,15 +191,28 @@ func Stop(ctx context.Context, jobId interface{}) error {
 			logger.Error(ctx, "can not find job execution with execution id:%v", id)
 			return errors.Errorf("can not find job execution with execution id:%v", id)
 		}
-		if job, ok := jobRegistry[execution.JobName]; ok {
-			return job.Stop(ctx, execution)
-		} else {
+		if !execution.JobStatus.IsStoppable() {
+			logger.Error(ctx, "job execution is not running, can not stop, jobExecutionId:%v, status:%v", id, execution.JobStatus)
+			return errors.Errorf("job execution is not running and can not be stopped, jobExecutionId:%v, status:%v", id, execution.JobStatus)
+		}
+		job, ok := jobRegistry[execution.JobName]
+		if !ok {
 			logger.Error(ctx, "can not find job with name:%v", execution.JobName)
 			return errors.Errorf("can not find job with name:%v", execution.JobName)
 		}
+		return toStdError(job.Stop(ctx, execution))
 	}
 	logger.Error(ctx, "job identifier:%v is either job name or job execution id", jobId)
 	return errors.Errorf("job identifier:%v is either job name or job execution id", jobId)
+}
+
+//toStdError converts a BatchError returned by the internals into a plain
+//error for the public API while preserving its message.
+func toStdError(be BatchError) error {
+	if be == nil {
+		return nil
+	}
+	return errors.New(be.Error())
 }
 
 // Restart reinitializes a previously executed job identified by job name or execution ID.

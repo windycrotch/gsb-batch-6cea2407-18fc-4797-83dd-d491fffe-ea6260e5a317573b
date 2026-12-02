@@ -217,6 +217,16 @@ func (step *chunkStep) Exec(ctx context.Context, execution *StepExecution) (err 
 	input := newChunk()
 	output := newChunk()
 	for !input.end {
+		//Observe an accepted stop request before opening the next chunk so the
+		//step converges quickly instead of starting work that must be rolled
+		//back. The check also guarantees no new writes happen after stop.
+		if stopping, sErr := checkJobStopping(execution.JobExecution); sErr != nil {
+			err = sErr
+			break
+		} else if stopping {
+			err = NewBatchError(ErrCodeStop, "the job is stopped")
+			break
+		}
 		tx, txErr := txManager.BeginTx()
 		if txErr != nil {
 			logger.Error(ctx, "start transaction err, jobExecutionId:%v, stepName:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, txErr)
@@ -251,8 +261,12 @@ func (step *chunkStep) Exec(ctx context.Context, execution *StepExecution) (err 
 				logger.Error(ctx, "save step execution failed, jobExecutionId:%v, stepName:%v, execution:%+v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, execution, e)
 			}
 			break
-		} else if len(input.items) > 0 {
-			execution.ReadCount += int64(len(input.items))
+		} else if chunkRead := len(input.items) + len(input.skipItems); chunkRead > 0 {
+			//ReadCount counts every item read into the chunk (filtered ones
+			//included), FilterCount the ones the processor dropped and
+			//WriteCount the ones persisted, so the invariant
+			//read = write + filter always holds.
+			execution.ReadCount += int64(chunkRead)
 			execution.WriteCount += int64(len(output.items))
 			execution.FilterCount += int64(len(input.skipItems))
 			execution.CommitCount++
@@ -336,6 +350,11 @@ func (step *chunkStep) doChunk(ctx context.Context, chunk *ChunkContext, input *
 
 	output.items = output.items[0:0]
 	if len(input.items) > 0 {
+		//Collect the indices of items filtered out by the processor first.
+		//Removing them while iterating would shift the slice under the loop
+		//index and cause later items to be skipped / earlier ones processed
+		//twice, so all removals happen after the loop.
+		filteredIndexes := make([]int, 0)
 		for index, item := range input.items {
 			outItem := item
 			if step.processor != nil {
@@ -352,8 +371,13 @@ func (step *chunkStep) doChunk(ctx context.Context, chunk *ChunkContext, input *
 			if outItem != nil {
 				output.items = append(output.items, outItem)
 			} else {
-				input.skip(index)
+				filteredIndexes = append(filteredIndexes, index)
 			}
+		}
+		//Remove filtered items from the input chunk in descending index order
+		//so each deletion does not disturb the remaining indices.
+		for i := len(filteredIndexes) - 1; i >= 0; i-- {
+			input.skip(filteredIndexes[i])
 		}
 		if len(output.items) > 0 && step.writer != nil {
 			err = step.writer.Write(output.items, chunk)
@@ -380,6 +404,9 @@ func (step *chunkStep) doChunk(ctx context.Context, chunk *ChunkContext, input *
 func readChunk(reader Reader, chunk *ChunkContext, input *chunk, chunkSize uint) BatchError {
 	input.end = false
 	input.items = input.items[0:0]
+	//Start from an empty filter set for every chunk; otherwise filtered
+	//items would accumulate across chunks and be counted more than once.
+	input.skipItems = input.skipItems[0:0]
 	for i := 0; i < int(chunkSize); i++ {
 		item, err := reader.Read(chunk)
 		if err != nil {

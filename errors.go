@@ -109,4 +109,8 @@ const (
 	ErrCodeDbFail = "db_fail"
 	//ErrCodeGeneral general error
 	ErrCodeGeneral = "general"
+	//ErrCodeIllegalState an error indicating the operation is not allowed on
+	//the current execution status, e.g. stopping a job that has already ended
+	//or that has never been started.
+	ErrCodeIllegalState = "illegal_state"
 )

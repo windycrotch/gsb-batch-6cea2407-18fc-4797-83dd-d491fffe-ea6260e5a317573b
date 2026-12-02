@@ -53,6 +53,13 @@ type StepExecution struct {
 
 func (execution *StepExecution) finish(err BatchError) {
 	if err != nil {
+		//A stop signal must converge the step to STOPPED; treating it as a
+		//generic failure would resurrect the durable stop marker as FAILED.
+		if err.Code() == ErrCodeStop {
+			execution.StepStatus = status.STOPPED
+			execution.EndTime = time.Now()
+			return
+		}
 		execution.StepStatus = status.FAILED
 		execution.FailError = err
 		execution.EndTime = time.Now()
