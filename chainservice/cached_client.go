@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"math/big"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chainbound/apollo/log"
@@ -16,10 +18,15 @@ import (
 )
 
 type CachedClient struct {
-	// client is the internal ethclient.Client
-	client *ethclient.Client
+	// clientMu guards client. The underlying ethclient can be replaced when a
+	// shared chain connection is re-dialed after a transport failure; all
+	// queries sharing this CachedClient then use the fresh connection for new
+	// requests without mutating the clients map (which would race).
+	clientMu sync.RWMutex
+	client   *ethclient.Client
 
-	// internal stats
+	// internal stats (updated atomically because multiple queries share
+	// this client and issue requests concurrently)
 	contractCallRequests   uint64
 	headerByNumberRequests uint64
 	subscribeRequests      uint64
@@ -52,6 +59,22 @@ func NewCachedClient(client *ethclient.Client, logParts int) *CachedClient {
 	}
 }
 
+// Client returns the current underlying ethclient.
+func (c *CachedClient) Client() *ethclient.Client {
+	c.clientMu.RLock()
+	defer c.clientMu.RUnlock()
+	return c.client
+}
+
+// ReplaceClient swaps in a freshly dialed client. Old in-flight calls keep
+// using the previous pointer; the old client is not closed here because other
+// queries may still have requests or subscriptions attached to it.
+func (c *CachedClient) ReplaceClient(client *ethclient.Client) {
+	c.clientMu.Lock()
+	defer c.clientMu.Unlock()
+	c.client = client
+}
+
 // genCallKey will generate a unique key per contract call. If the call
 // returns an immutable value, like ERC20 metadata, the key will be the
 // contract address. Otherwise it will be a combination of contract
@@ -73,13 +96,13 @@ func (c *CachedClient) CallContract(ctx context.Context, msg ethereum.CallMsg, b
 	key := genCallKey(msg, blockNumber)
 	if data, ok := c.cache.Get(key); ok {
 		c.logger.Trace().Str("to", msg.To.String()).Str("data", string(data.([]byte))).Msg("cache hit")
-		c.cacheHits++
+		atomic.AddInt64(&c.cacheHits, 1)
 		return data.([]byte), nil
 	}
 
-	c.contractCallRequests++
+	atomic.AddUint64(&c.contractCallRequests, 1)
 
-	data, err := c.client.CallContract(ctx, msg, blockNumber)
+	data, err := c.Client().CallContract(ctx, msg, blockNumber)
 	if err != nil {
 		return nil, err
 	}
@@ -93,14 +116,14 @@ func (c *CachedClient) CallContract(ctx context.Context, msg ethereum.CallMsg, b
 func (c *CachedClient) HeaderByNumber(ctx context.Context, number *big.Int) (*types.Header, error) {
 	if number != nil {
 		if header, ok := c.headerCache.Get(number.Int64()); ok {
-			c.cacheHits++
+			atomic.AddInt64(&c.cacheHits, 1)
 			return header.(*types.Header), nil
 		}
 	}
 
-	c.headerByNumberRequests++
+	atomic.AddUint64(&c.headerByNumberRequests, 1)
 
-	header, err := c.client.HeaderByNumber(ctx, number)
+	header, err := c.Client().HeaderByNumber(ctx, number)
 	if err != nil {
 		return nil, err
 	}
@@ -111,15 +134,15 @@ func (c *CachedClient) HeaderByNumber(ctx context.Context, number *big.Int) (*ty
 }
 
 func (c *CachedClient) SubscribeFilterLogs(ctx context.Context, query ethereum.FilterQuery, ch chan<- types.Log) (ethereum.Subscription, error) {
-	c.subscribeRequests++
+	atomic.AddUint64(&c.subscribeRequests, 1)
 
-	return c.client.SubscribeFilterLogs(ctx, query, ch)
+	return c.Client().SubscribeFilterLogs(ctx, query, ch)
 }
 
 func (c *CachedClient) FilterLogs(ctx context.Context, query ethereum.FilterQuery) ([]types.Log, error) {
-	c.filterRequests++
+	atomic.AddUint64(&c.filterRequests, 1)
 
-	return c.client.FilterLogs(ctx, query)
+	return c.Client().FilterLogs(ctx, query)
 }
 
 // SmartFilterLogs splits up the range in equally large parts. It will concurrently try to get all the logs for the parts,

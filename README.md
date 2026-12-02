@@ -108,6 +108,46 @@ apollo --stdout
 ```
 The default mode is historical mode.
 
+#### Hybrid mode (backfill → realtime)
+Run the same query first over its historical block range in retriable block
+shards, and once the backfill reaches the chain head, switch seamlessly to a
+live subscription:
+```bash
+apollo --hybrid --csv --rate-limit 20
+```
+The handoff is gap-free and duplicate-free: subscriptions are opened before the
+final bridge range is fetched up to a fresh head, and every log is deduplicated
+by its stable identity (block hash + log index). The same dedup gate protects
+shard retries and the backfill/subscription overlap, so retried shards never
+write a row twice.
+
+Reliability semantics:
+- **Shard retries**: a failed backfill shard is retried independently with
+  exponential backoff (`--shard-retries`, `--shard-backoff`) and advances a
+  per-query checkpoint (`--state-dir`, default `.apollo-state`); a restart
+  resumes from the last committed shard instead of replaying the whole range.
+- **Reconnects**: a dropped subscription or node error triggers bounded
+  reconnect/catch-up rounds (`--max-reconnects`, `--reconnect-backoff`), each
+  re-fetching from the last confirmed block (inclusive). Exhausting the budget
+  exits with a non-zero status while all already-written rows are retained
+  (CSV rows are flushed per line; Postgres writes are committed per row with a
+  durable `apollo_write_dedup` idempotency table).
+- **HTTP-only RPCs**: endpoints that do not support `eth_subscribe`
+  automatically fall back to polling `eth_getLogs` (`--poll-interval`).
+- **Multiple queries** share one chain client and rate limiter per chain; each
+  query runs as an independent supervised job, so one query ending or failing
+  never closes or blocks another query's channels. On `SIGINT`/`SIGTERM` Apollo
+  stops initiating new requests, lets in-flight results finish writing and then
+  exits cleanly (a second interrupt forces exit).
+- CSV files and Postgres tables stay one-per-query with the save-block column
+  order declared in the HCL schema, stable across retries, reconnects and
+  restarts.
+
+Tuning flags: `--shard-blocks` (default 1000), `--shard-retries` (3),
+`--shard-backoff` (500ms base), `--max-reconnects` (5),
+`--reconnect-backoff` (1s base), `--poll-interval` (2s), `--state-dir`
+(`.apollo-state`; pass an empty string to disable checkpoint persistence).
+
 ## Output
 There are 3 output options:
 * `stdout`: this will just print the results to your terminal.

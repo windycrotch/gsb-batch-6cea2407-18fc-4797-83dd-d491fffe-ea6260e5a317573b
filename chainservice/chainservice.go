@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/big"
+	"sync/atomic"
 	"time"
 
 	"github.com/chainbound/apollo/bindings/erc20"
@@ -47,6 +48,10 @@ type ChainService struct {
 	processingTime time.Duration
 
 	logParts int
+
+	// pollInterval is the polling interval used by the hybrid live phase when
+	// the RPC endpoint does not support log subscriptions (HTTP-only).
+	pollInterval time.Duration
 }
 
 func NewChainService(defaultTimeout time.Duration, actionsPerSecond, logParts int, rpcs map[apolloTypes.Chain]string) *ChainService {
@@ -59,7 +64,17 @@ func NewChainService(defaultTimeout time.Duration, actionsPerSecond, logParts in
 		rateLimiter:      ratelimit.New(actionsPerSecond),
 		logger:           log.NewLogger("chainservice"),
 		logParts:         logParts,
+		pollInterval:     2 * time.Second,
 	}
+}
+
+// SetPollInterval configures the HTTP polling fallback interval for hybrid
+// live streams.
+func (c *ChainService) SetPollInterval(d time.Duration) *ChainService {
+	if d > 0 {
+		c.pollInterval = d
+	}
+	return c
 }
 
 // Connect will create a CachedClient and a BlockDater for the given chain
@@ -75,6 +90,90 @@ func (c *ChainService) Connect(ctx context.Context, chain apolloTypes.Chain) (*C
 	c.clients[chain] = NewCachedClient(client, c.logParts)
 	c.blockDaters[chain] = NewBlockDater(client)
 	return c, nil
+}
+
+// PrepareQueryBlocks fills the per-query start/end/interval blocks from the
+// schema-level settings, resolving timestamps and time-based intervals
+// through the chain BlockDater. It is used by the historical and hybrid paths.
+func (c *ChainService) PrepareQueryBlocks(ctx context.Context, schema *dsl.DynamicSchema, query *dsl.QuerySchema) error {
+	query.StartBlock = schema.StartBlock
+	query.EndBlock = schema.EndBlock
+	query.BlockInterval = schema.BlockInterval
+
+	if schema.StartBlock == 0 && schema.StartTime != 0 {
+		n, err := c.BlockByTimestamp(ctx, query.Chain, schema.StartTime)
+		if err != nil {
+			return err
+		}
+		query.StartBlock = n
+	}
+
+	if schema.EndBlock == 0 && schema.EndTime != 0 {
+		n, err := c.BlockByTimestamp(ctx, query.Chain, schema.EndTime)
+		if err != nil {
+			return err
+		}
+		query.EndBlock = n
+	}
+
+	if schema.BlockInterval == 0 && schema.TimeInterval != 0 {
+		n, err := c.SecondsToBlockInterval(ctx, query.Chain, schema.TimeInterval)
+		if err != nil {
+			return err
+		}
+		query.BlockInterval = n
+	}
+
+	return nil
+}
+
+// HeadBlock returns the latest block number on the given chain. Every call
+// goes through the shared rate limiter so all queries on the chain share the
+// same request budget.
+func (c *ChainService) HeadBlock(ctx context.Context, chain apolloTypes.Chain) (uint64, error) {
+	c.rateLimiter.Take()
+
+	reqCtx, cancel := context.WithTimeout(ctx, c.defaultTimeout)
+	defer cancel()
+
+	n, err := c.clients[chain].Client().BlockNumber(reqCtx)
+	if err != nil {
+		return 0, fmt.Errorf("getting head block: %w", err)
+	}
+	return n, nil
+}
+
+// ReconnectChain re-dials the RPC endpoint for a chain and swaps the underlying
+// client inside the shared CachedClient. The clients map itself is not mutated,
+// so concurrent queries holding the shared CachedClient never race on map
+// access; new requests use the fresh connection while in-flight calls keep
+// their old client.
+func (c *ChainService) ReconnectChain(ctx context.Context, chain apolloTypes.Chain) error {
+	rpcURL, ok := c.rpcs[chain]
+	if !ok || rpcURL == "" {
+		return fmt.Errorf("no rpc configured for chain %s", chain)
+	}
+
+	client, err := ethclient.DialContext(ctx, rpcURL)
+	if err != nil {
+		return fmt.Errorf("reconnecting to %s (%s): %w", chain, rpcURL, err)
+	}
+
+	if cached, ok := c.clients[chain]; ok && cached != nil {
+		cached.ReplaceClient(client)
+	} else {
+		c.clients[chain] = NewCachedClient(client, c.logParts)
+	}
+	c.blockDaters[chain] = NewBlockDater(client)
+
+	c.logger.Info().Str("chain", string(chain)).Msg("reconnected chain client")
+	return nil
+}
+
+// RateLimiter exposes the shared limiter for adapters that issue their own
+// requests.
+func (c *ChainService) RateLimiter() ratelimit.Limiter {
+	return c.rateLimiter
 }
 
 // Start handles the schema. For every query
@@ -102,25 +201,8 @@ func (c *ChainService) Start(ctx context.Context, schema *dsl.DynamicSchema, opt
 		// If we're running in realtime mode we don't need all this
 		if !opts.Realtime {
 			// Fill in start, end and interval blocks per query, since these can differ
-			if schema.StartBlock == 0 && schema.StartTime != 0 {
-				query.StartBlock, err = c.BlockByTimestamp(ctx, query.Chain, schema.StartTime)
-				if err != nil {
-					return err
-				}
-			}
-
-			if schema.EndBlock == 0 && schema.EndTime != 0 {
-				query.EndBlock, err = c.BlockByTimestamp(ctx, query.Chain, schema.EndTime)
-				if err != nil {
-					return err
-				}
-			}
-
-			if schema.BlockInterval == 0 && schema.TimeInterval != 0 {
-				query.BlockInterval, err = c.SecondsToBlockInterval(ctx, query.Chain, schema.TimeInterval)
-				if err != nil {
-					return err
-				}
+			if err := c.PrepareQueryBlocks(ctx, schema, query); err != nil {
+				return err
 			}
 		}
 
@@ -244,7 +326,7 @@ func (c ChainService) SecondsToBlockInterval(ctx context.Context, chain apolloTy
 func (c ChainService) Balance(chain apolloTypes.Chain, address common.Address, block *big.Int) (float64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	rawInt, err := c.clients[chain].client.BalanceAt(ctx, address, block)
+	rawInt, err := c.clients[chain].Client().BalanceAt(ctx, address, block)
 	if err != nil {
 		return 0, err
 	}
@@ -262,7 +344,7 @@ func (c ChainService) TokenBalance(chain apolloTypes.Chain, address, tokenAddres
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	client := c.clients[chain].client
+	client := c.clients[chain].Client()
 
 	tokenCaller, err := erc20.NewErc20Caller(tokenAddress, client)
 	if err != nil {
@@ -292,11 +374,11 @@ func (c ChainService) TokenBalance(chain apolloTypes.Chain, address, tokenAddres
 
 func (c ChainService) DumpMetrics() {
 	for chain, client := range c.clients {
-		c.logger.Info().Str("chain", string(chain)).Msgf("contract_calls: %d requests", client.contractCallRequests)
-		c.logger.Info().Str("chain", string(chain)).Msgf("header_by_number: %d requests", client.headerByNumberRequests)
-		c.logger.Info().Str("chain", string(chain)).Msgf("subscribe_logs: %d requests", client.subscribeRequests)
-		c.logger.Info().Str("chain", string(chain)).Msgf("filter_logs: %d requests", client.filterRequests)
-		c.logger.Info().Str("chain", string(chain)).Msgf("cache_hits: %d requests", client.cacheHits)
+		c.logger.Info().Str("chain", string(chain)).Msgf("contract_calls: %d requests", atomic.LoadUint64(&client.contractCallRequests))
+		c.logger.Info().Str("chain", string(chain)).Msgf("header_by_number: %d requests", atomic.LoadUint64(&client.headerByNumberRequests))
+		c.logger.Info().Str("chain", string(chain)).Msgf("subscribe_logs: %d requests", atomic.LoadUint64(&client.subscribeRequests))
+		c.logger.Info().Str("chain", string(chain)).Msgf("filter_logs: %d requests", atomic.LoadUint64(&client.filterRequests))
+		c.logger.Info().Str("chain", string(chain)).Msgf("cache_hits: %d requests", atomic.LoadInt64(&client.cacheHits))
 
 		if c.processingTime == 0 {
 			c.logger.Info().Str("chain", string(chain)).Msgf("processing_time: %s", time.Since(c.startTime))

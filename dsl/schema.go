@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"os"
 	"path"
+	"sort"
 	"time"
 
 	"github.com/chainbound/apollo/types"
@@ -18,6 +19,7 @@ import (
 	"github.com/hashicorp/hcl/v2/hcldec"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/zclconf/go-cty/cty"
+	"github.com/zclconf/go-cty/cty/function"
 	"github.com/zclconf/go-cty/cty/gocty"
 )
 
@@ -129,28 +131,35 @@ func (q *QuerySchema) EvalTransforms(tp types.ResultType, identifier string) err
 // EvalFilter evaluates the filter list, and if one of the items
 // evaluates to false, it returns false and the evaluation should be stopped.
 func (s *DynamicSchema) EvalFilter(queryName string) (bool, error) {
+	for _, q := range s.QuerySchemas {
+		if q.Name == queryName {
+			return s.EvalFilterQuery(q)
+		}
+	}
+
+	return true, nil
+}
+
+// EvalFilterQuery evaluates the filter block of one specific query schema.
+func (s *DynamicSchema) EvalFilterQuery(q *QuerySchema) (bool, error) {
 	filterspec := hcldec.AttrSpec{
 		Name: "filter",
 		Type: cty.List(cty.Bool),
 	}
 
 	var filters []bool
-	for _, q := range s.QuerySchemas {
-		if q.Name == queryName {
-			if q.Filters == nil {
-				return true, nil
-			}
+	if q.Filters == nil {
+		return true, nil
+	}
 
-			v, diags := hcldec.Decode(q.Filters, &filterspec, q.EvalContext)
-			if diags.HasErrors() {
-				return false, diags.Errs()[0]
-			}
+	v, diags := hcldec.Decode(q.Filters, &filterspec, q.EvalContext)
+	if diags.HasErrors() {
+		return false, diags.Errs()[0]
+	}
 
-			err := gocty.FromCtyValue(v, &filters)
-			if err != nil {
-				return false, err
-			}
-		}
+	err := gocty.FromCtyValue(v, &filters)
+	if err != nil {
+		return false, err
 	}
 
 	// Check if all outputs evaluate to true, otherwise return false
@@ -172,39 +181,50 @@ type ChainFunctionProvider interface {
 // EvalSave updates the evaluation context, evaluates the transform blocks and then
 // evaluates the save block. The results will be returned as a map.
 func (s *DynamicSchema) EvalSave(provider ChainFunctionProvider, res types.CallResult) (map[string]cty.Value, error) {
-	outputs := make(map[string]cty.Value)
 	for _, q := range s.QuerySchemas {
 		if q.Name == res.QueryName {
-			if q.EvalContext.Variables == nil {
-				q.EvalContext.Variables = make(map[string]cty.Value)
-			}
-
-			for k, v := range GenerateContextVars(res) {
-				q.EvalContext.Variables[k] = v
-			}
-
-			for k, v := range BuildChainFunctions(provider, res.Chain, big.NewInt(int64(res.BlockNumber))) {
-				q.EvalContext.Functions[k] = v
-			}
-
-			if err := q.EvalTransforms(res.Type, res.Identifier); err != nil {
-				return nil, err
-			}
-
-			ok, err := s.EvalFilter(res.QueryName)
-			if err != nil {
-				return nil, err
-			}
-
-			if !ok {
-				return nil, nil
-			}
-
-			diags := gohcl.DecodeBody(q.Saves.Options, q.EvalContext, &outputs)
-			if diags.HasErrors() {
-				return nil, diags.Errs()[0]
-			}
+			return s.EvalSaveQuery(q, provider, res)
 		}
+	}
+
+	return map[string]cty.Value{}, nil
+}
+
+// EvalSaveQuery evaluates the save block of the exact query schema q. This is
+// the preferred entry point for concurrent/hybrid execution because it uses
+// the query's own (per-query cloned) evaluation context and works correctly
+// when loop-generated queries share a name. A nil map result means the row
+// was filtered out.
+func (s *DynamicSchema) EvalSaveQuery(q *QuerySchema, provider ChainFunctionProvider, res types.CallResult) (map[string]cty.Value, error) {
+	outputs := make(map[string]cty.Value)
+	if q.EvalContext.Variables == nil {
+		q.EvalContext.Variables = make(map[string]cty.Value)
+	}
+
+	for k, v := range GenerateContextVars(res) {
+		q.EvalContext.Variables[k] = v
+	}
+
+	for k, v := range BuildChainFunctions(provider, res.Chain, big.NewInt(int64(res.BlockNumber))) {
+		q.EvalContext.Functions[k] = v
+	}
+
+	if err := q.EvalTransforms(res.Type, res.Identifier); err != nil {
+		return nil, err
+	}
+
+	ok, err := s.EvalFilterQuery(q)
+	if err != nil {
+		return nil, err
+	}
+
+	if !ok {
+		return nil, nil
+	}
+
+	diags := gohcl.DecodeBody(q.Saves.Options, q.EvalContext, &outputs)
+	if diags.HasErrors() {
+		return nil, diags.Errs()[0]
 	}
 
 	return outputs, nil
@@ -221,7 +241,7 @@ func (s DynamicSchema) Validate(opts types.ApolloOpts) error {
 	}
 
 	if hasMethods {
-		if opts.Realtime {
+		if opts.Realtime || opts.Hybrid {
 			if s.BlockInterval == 0 && s.TimeInterval == 0 {
 				return ErrNoIntervalRealtime
 			}
@@ -235,7 +255,11 @@ func (s DynamicSchema) Validate(opts types.ApolloOpts) error {
 	}
 
 	if hasEvents {
-		if !opts.Realtime {
+		// In hybrid mode the historical event shard span comes from the
+		// --shard-blocks flag and the live phase is subscription driven; a
+		// top-level interval is only meaningful for method polling and is
+		// allowed (and required above when methods are present).
+		if !opts.Realtime && !opts.Hybrid {
 			if s.BlockInterval != 0 {
 				return ErrIntervalDefinedForHistoricalEvents
 			}
@@ -363,6 +387,74 @@ type Save struct {
 	Options hcl.Body `hcl:",remain"`
 }
 
+// SaveColumns returns the save-block attribute names in the order they were
+// declared in the HCL source. This gives CSV headers and SQL column lists a
+// stable, schema-defined order that does not depend on Go map iteration or on
+// which result first creates the output. It returns nil when the body is not a
+// native HCL syntax body (callers should fall back to a deterministic order).
+func (q *QuerySchema) SaveColumns() []string {
+	body, ok := q.Saves.Options.(*hclsyntax.Body)
+	if !ok || body == nil {
+		return nil
+	}
+
+	type positioned struct {
+		name string
+		line int
+		col  int
+	}
+
+	attrs := make([]positioned, 0, len(body.Attributes))
+	for name, attr := range body.Attributes {
+		attrs = append(attrs, positioned{
+			name: name,
+			line: attr.SrcRange.Start.Line,
+			col:  attr.SrcRange.Start.Column,
+		})
+	}
+
+	sort.Slice(attrs, func(i, j int) bool {
+		if attrs[i].line != attrs[j].line {
+			return attrs[i].line < attrs[j].line
+		}
+		return attrs[i].col < attrs[j].col
+	})
+
+	columns := make([]string, 0, len(attrs))
+	for _, a := range attrs {
+		columns = append(columns, a.name)
+	}
+
+	return columns
+}
+
+// CloneEvalContext returns an independent copy of ctx's variable and function
+// maps. Each query gets its own context so that concurrent queries (and their
+// transform/save evaluations) cannot race on or leak variables into each
+// other's evaluation context.
+func CloneEvalContext(ctx *hcl.EvalContext) *hcl.EvalContext {
+	clone := &hcl.EvalContext{}
+	if ctx == nil {
+		return clone
+	}
+
+	if ctx.Variables != nil {
+		clone.Variables = make(map[string]cty.Value, len(ctx.Variables))
+		for k, v := range ctx.Variables {
+			clone.Variables[k] = v
+		}
+	}
+
+	if ctx.Functions != nil {
+		clone.Functions = make(map[string]function.Function, len(ctx.Functions))
+		for k, v := range ctx.Functions {
+			clone.Functions[k] = v
+		}
+	}
+
+	return clone
+}
+
 // InitialContext returns the initial context at the start of evaluation.
 // It has nothing but the most basic functions and variables.
 func InitialContext() hcl.EvalContext {
@@ -441,10 +533,11 @@ func NewSchema(confDir string) (*DynamicSchema, error) {
 		}
 	}
 
-	// For every query, add the evaluation context (we need it later),
-	// then parse and load the needed ABIs.
+	// For every query, give it an independent evaluation context (we need it
+	// later) so concurrent query evaluations cannot share mutable variable /
+	// function maps, then parse and load the needed ABIs.
 	for _, query := range s.QuerySchemas {
-		query.EvalContext = s.EvalContext
+		query.EvalContext = CloneEvalContext(s.EvalContext)
 
 		for _, event := range query.EventSchemas {
 			f, err := os.Open(path.Join(confDir, event.AbiPath))

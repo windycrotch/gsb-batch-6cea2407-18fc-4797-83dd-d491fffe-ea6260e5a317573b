@@ -3,10 +3,15 @@ package dsl
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"testing"
 )
 
 func TestNewSchema(t *testing.T) {
+	if _, err := os.Stat("../test/schema.hcl"); os.IsNotExist(err) {
+		t.Skip("test fixture ../test/schema.hcl is not present in the snapshot")
+	}
+
 	s, err := NewSchema("../test")
 	if err != nil {
 		t.Fatal(err)
