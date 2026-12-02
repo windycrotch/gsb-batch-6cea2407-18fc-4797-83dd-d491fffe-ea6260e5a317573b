@@ -1,0 +1,16 @@
+hosts:
+  - 13.37.11.2:8091
+maxIdemponentCallAttempts: 1
+username: user
+password: 123456
+bucketName: travel-sample
+dcp:
+  group:
+    name: groupName
+    membership:
+      type: static
+metadata:
+  type: couchbase
+  readOnly: true
+  config:
+    bucket: travel-sample

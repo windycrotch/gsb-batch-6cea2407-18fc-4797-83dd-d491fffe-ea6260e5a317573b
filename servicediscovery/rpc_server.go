@@ -1,0 +1,643 @@
+package servicediscovery
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Trendyol/go-dcp/config"
+	"github.com/Trendyol/go-dcp/logger"
+	"github.com/Trendyol/go-dcp/models"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
+)
+
+const (
+	maxRPCConnections         = 1024
+	serverKeepaliveTime       = 30 * time.Second
+	serverKeepaliveTimeout    = 10 * time.Second
+	serverKeepaliveMinTime    = 5 * time.Second
+	defaultStreamClientTimout = 5 * time.Second
+	errNotLeaderMsg           = "not leader"
+)
+
+var errServerShutdown = errors.New("grpc rpc server shutting down")
+
+type Server interface {
+	Listen()
+	Shutdown()
+}
+
+type ServerOption func(*server)
+
+func WithServerTLS(cfg config.RPCTLS) ServerOption {
+	return func(s *server) {
+		s.tlsOpts = cfg
+	}
+}
+
+func WithServerTLSConfig(tlsCfg *tls.Config) ServerOption {
+	return func(s *server) {
+		s.tlsConfig = tlsCfg
+	}
+}
+
+type server struct {
+	listener   net.Listener
+	grpcServer *grpc.Server
+	handler    *Handler
+	sessions   map[*bidiSession]struct{}
+	tlsConfig  *tls.Config
+	tlsOpts    config.RPCTLS
+	port       int
+	mu         sync.Mutex
+	wg         sync.WaitGroup
+	stopping   atomic.Bool
+}
+
+type Handler struct {
+	serviceDiscovery ServiceDiscovery
+	myIdentity       *models.Identity
+	port             int
+}
+
+func (rh *Handler) Ping(_ Ping, reply *Pong) error {
+	*reply = Pong{
+		From: rh.myIdentity,
+	}
+
+	return nil
+}
+
+func isValidRegisterIdentity(myIdentity, target *models.Identity) error {
+	if target == nil || target.IP == "" || target.Name == "" {
+		return errors.New("invalid register payload: identity IP and Name are required")
+	}
+
+	ip := net.ParseIP(target.IP)
+	if ip == nil {
+		return fmt.Errorf("invalid register payload: malformed IP %q", target.IP)
+	}
+
+	if myIdentity != nil && (myIdentity.Equal(target) || (myIdentity.Name != "" && myIdentity.Name == target.Name)) {
+		return errors.New("invalid register payload: cannot register self as follower")
+	}
+
+	// Block loopback registration in production pod networks where self IP is non-loopback.
+	if myIdentity != nil && myIdentity.IP != "" {
+		myIP := net.ParseIP(myIdentity.IP)
+		if myIP != nil && !myIP.IsLoopback() && ip.IsLoopback() {
+			return fmt.Errorf("invalid register payload: loopback IP %q rejected", target.IP)
+		}
+	}
+
+	return nil
+}
+
+func validateRebalancePayload(memberNumber int, totalMembers int) error {
+	if totalMembers < 1 || totalMembers > config.MaxTotalMembers ||
+		memberNumber < 1 || memberNumber > totalMembers {
+		return fmt.Errorf("invalid rebalance payload: memberNumber=%d totalMembers=%d", memberNumber, totalMembers)
+	}
+	return nil
+}
+
+func validateRebalanceMessage(req *sessionMessage) error {
+	if req == nil {
+		return errors.New("invalid rebalance payload: nil request")
+	}
+	if err := validateRebalancePayload(int(req.MemberNumber), int(req.TotalMembers)); err != nil {
+		return err
+	}
+	if len(req.MemberIDs) > config.MaxTotalMembers {
+		return fmt.Errorf("invalid rebalance payload: memberIDs count=%d exceeds max %d", len(req.MemberIDs), config.MaxTotalMembers)
+	}
+	return nil
+}
+
+func (rh *Handler) Register(payload Register, reply *bool) error {
+	if err := isValidRegisterIdentity(rh.myIdentity, payload.Identity); err != nil {
+		*reply = false
+		return err
+	}
+
+	followerClient, err := NewClient(rh.port, rh.myIdentity, payload.Identity)
+	if err != nil {
+		*reply = false
+		return err
+	}
+
+	followerService := NewService(followerClient, payload.Identity.Name, payload.Identity.ClusterJoinTime)
+	if rh.serviceDiscovery != nil {
+		rh.serviceDiscovery.Add(followerService)
+	}
+
+	logger.Log.Debug("registered client", "client", payload.Identity.Name)
+
+	*reply = true
+
+	return nil
+}
+
+func (rh *Handler) Rebalance(payload Rebalance, reply *bool) error {
+	if err := validateRebalancePayload(payload.MemberNumber, payload.TotalMembers); err != nil {
+		*reply = false
+		return err
+	}
+
+	if rh.serviceDiscovery != nil {
+		rh.serviceDiscovery.SetInfo(payload.MemberNumber, payload.TotalMembers)
+	}
+
+	*reply = true
+
+	return nil
+}
+
+func (s *server) trackSession(sess *bidiSession) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopping.Load() || len(s.sessions) >= maxRPCConnections {
+		return false
+	}
+	if s.sessions == nil {
+		s.sessions = make(map[*bidiSession]struct{})
+	}
+	s.sessions[sess] = struct{}{}
+	return true
+}
+
+func (s *server) untrackSession(sess *bidiSession) {
+	s.mu.Lock()
+	delete(s.sessions, sess)
+	s.mu.Unlock()
+}
+
+func (s *server) resolveTLSConfig() (*tls.Config, error) {
+	if s.tlsConfig != nil {
+		cfg := s.tlsConfig.Clone()
+		if cfg.MinVersion == 0 {
+			cfg.MinVersion = tls.VersionTLS12
+		}
+		return cfg, nil
+	}
+	return BuildServerTLSConfig(s.tlsOpts)
+}
+
+func (s *server) handleStreamRequest(
+	sess *bidiSession,
+	req *sessionMessage,
+	stateMu *sync.Mutex,
+	registeredService **Service,
+) *sessionMessage {
+	switch req.Kind {
+	case messageKindPingRequest:
+		return &sessionMessage{
+			Kind: messageKindPingResponse,
+			From: s.handler.myIdentity,
+			OK:   true,
+		}
+	case messageKindRegisterRequest:
+		return s.handleRegisterRequest(sess, req, stateMu, registeredService)
+	case messageKindRebalanceRequest:
+		return s.handleRebalanceRequest(req)
+	case messageKindReleasedReport:
+		s.handleReleasedReport(sess, req, stateMu, registeredService)
+		return nil
+	case messageKindUnspecified, messageKindPingResponse, messageKindRegisterResponse,
+		messageKindRebalanceResponse, messageKindClose, messageKindBarrierReady:
+		return nil
+	default:
+		return nil
+	}
+}
+
+func (s *server) handleRegisterRequest(
+	sess *bidiSession,
+	req *sessionMessage,
+	stateMu *sync.Mutex,
+	registeredService **Service,
+) *sessionMessage {
+	if err := isValidRegisterIdentity(s.handler.myIdentity, req.Identity); err != nil {
+		return &sessionMessage{
+			Kind:  messageKindRegisterResponse,
+			From:  s.handler.myIdentity,
+			OK:    false,
+			Error: err.Error(),
+		}
+	}
+
+	if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok && !sd.amILeader.Load() {
+		return &sessionMessage{
+			Kind:  messageKindRegisterResponse,
+			From:  s.handler.myIdentity,
+			OK:    false,
+			Error: errNotLeaderMsg,
+		}
+	}
+
+	var replaced *Service
+	stateMu.Lock()
+	if sess.isClosed() {
+		stateMu.Unlock()
+		return &sessionMessage{
+			Kind:  messageKindRegisterResponse,
+			From:  s.handler.myIdentity,
+			OK:    false,
+			Error: errSessionClosed.Error(),
+		}
+	}
+	existing := *registeredService
+	if existing == nil ||
+		existing.Name != req.Identity.Name ||
+		existing.ClusterJoinTime != req.Identity.ClusterJoinTime ||
+		existing.AssignmentStrategy != req.AssignmentStrategy {
+		sc := newStreamClient(sess, s.handler.myIdentity, req.Identity)
+		svc := NewService(sc, req.Identity.Name, req.Identity.ClusterJoinTime)
+		svc.AssignmentStrategy = req.AssignmentStrategy
+		if s.handler.serviceDiscovery != nil {
+			if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok {
+				var accepted bool
+				replaced, accepted = sd.addFromSessionIfLeader(svc, existing)
+				if !accepted {
+					stateMu.Unlock()
+					return &sessionMessage{
+						Kind:  messageKindRegisterResponse,
+						From:  s.handler.myIdentity,
+						OK:    false,
+						Error: errNotLeaderMsg,
+					}
+				}
+			} else {
+				s.handler.serviceDiscovery.Add(svc)
+			}
+		}
+		*registeredService = svc
+	} else if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok && !sd.amILeader.Load() {
+		stateMu.Unlock()
+		return &sessionMessage{
+			Kind:  messageKindRegisterResponse,
+			From:  s.handler.myIdentity,
+			OK:    false,
+			Error: errNotLeaderMsg,
+		}
+	}
+	stateMu.Unlock()
+
+	if replaced != nil && replaced.Client != nil {
+		_ = replaced.Client.Close()
+	}
+
+	logger.Log.Debug("registered client", "client", req.Identity.Name, "assignmentStrategy", req.AssignmentStrategy)
+	return &sessionMessage{
+		Kind: messageKindRegisterResponse,
+		From: s.handler.myIdentity,
+		OK:   true,
+	}
+}
+
+func (s *server) handleRebalanceRequest(req *sessionMessage) *sessionMessage {
+	if err := validateRebalanceMessage(req); err != nil {
+		return &sessionMessage{
+			Kind:  messageKindRebalanceResponse,
+			From:  s.handler.myIdentity,
+			OK:    false,
+			Error: err.Error(),
+		}
+	}
+	if s.handler.serviceDiscovery != nil {
+		if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok {
+			if !sd.amILeader.Load() {
+				leader, everAssigned := sd.getLeaderState()
+				switch {
+				case leader != nil:
+					if req.From != nil && req.From.Name != "" && leader.Name == req.From.Name {
+						applyIncomingRebalance(s.handler.serviceDiscovery, s.handler.myIdentity, req)
+					}
+				case !everAssigned:
+					if req.From != nil && req.From.Name != "" {
+						applyIncomingRebalance(s.handler.serviceDiscovery, s.handler.myIdentity, req)
+					}
+				}
+			}
+		} else {
+			applyIncomingRebalance(s.handler.serviceDiscovery, s.handler.myIdentity, req)
+		}
+	}
+	return &sessionMessage{
+		Kind: messageKindRebalanceResponse,
+		From: s.handler.myIdentity,
+		OK:   true,
+	}
+}
+
+func (s *server) handleReleasedReport(
+	sess *bidiSession,
+	req *sessionMessage,
+	stateMu *sync.Mutex,
+	registeredService **Service,
+) {
+	if req.Epoch == 0 || s.handler.serviceDiscovery == nil {
+		return
+	}
+	stateMu.Lock()
+	if sess != nil && sess.isClosed() {
+		stateMu.Unlock()
+		return
+	}
+	svc := *registeredService
+	stateMu.Unlock()
+
+	if svc == nil || svc.Name == "" {
+		return
+	}
+	if reporter, ok := s.handler.serviceDiscovery.(peerReleasedReporter); ok {
+		reporter.onPeerReleased(svc.Name, req.Epoch)
+	}
+}
+
+func (s *server) Session(stream grpc.ServerStream) error {
+	var (
+		stateMu           sync.Mutex
+		registeredService *Service
+	)
+
+	sess := newBidiSession(
+		stream,
+		nil,
+		func(cur *bidiSession, req *sessionMessage) *sessionMessage {
+			return s.handleStreamRequest(cur, req, &stateMu, &registeredService)
+		},
+		func(_ *bidiSession) {
+			var removed *Service
+			stateMu.Lock()
+			svc := registeredService
+			registeredService = nil
+			if svc != nil && s.handler.serviceDiscovery != nil {
+				if sd, ok := s.handler.serviceDiscovery.(*serviceDiscovery); ok {
+					removed = sd.removeIfSameWithoutClose(svc.Name, svc)
+				}
+			}
+			stateMu.Unlock()
+
+			if removed != nil && removed.Client != nil {
+				_ = removed.Client.Close()
+			}
+		},
+	)
+
+	if !s.trackSession(sess) {
+		return status.Error(codes.ResourceExhausted, "max rpc connections reached or server stopping")
+	}
+	defer s.untrackSession(sess)
+
+	sess.runReadLoop()
+	return nil
+}
+
+func (s *server) Listen() {
+	tlsCfg, err := s.resolveTLSConfig()
+	if err != nil {
+		logger.Log.Error("error while configuring rpc server tls", "error", err)
+		panic(err)
+	}
+
+	grpcOpts := []grpc.ServerOption{
+		grpc.ForceServerCodecV2(sessionCodec{}),
+		grpc.MaxConcurrentStreams(maxRPCConnections),
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			Time:    serverKeepaliveTime,
+			Timeout: serverKeepaliveTimeout,
+		}),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             serverKeepaliveMinTime,
+			PermitWithoutStream: true,
+		}),
+	}
+	if tlsCfg != nil {
+		grpcOpts = append(grpcOpts, grpc.Creds(credentials.NewTLS(tlsCfg)))
+	}
+
+	grpcServer := grpc.NewServer(grpcOpts...)
+	grpcServer.RegisterService(&serviceDiscoveryServiceDesc, s)
+
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", fmt.Sprintf(":%d", s.port))
+	if err != nil {
+		logger.Log.Error("error while listening rpc server", "error", err)
+		panic(err)
+	}
+
+	s.mu.Lock()
+	if s.stopping.Load() {
+		s.mu.Unlock()
+		_ = listener.Close()
+		grpcServer.Stop()
+		return
+	}
+	s.listener = listener
+	s.grpcServer = grpcServer
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	logger.Log.Info("rpc server started", "port", s.port, "tls", tlsCfg != nil)
+
+	go func() {
+		defer s.wg.Done()
+		if serveErr := grpcServer.Serve(listener); serveErr != nil && !s.stopping.Load() && !errors.Is(serveErr, grpc.ErrServerStopped) {
+			logger.Log.Error("rpc server serve error", "error", serveErr)
+		}
+		logger.Log.Info("rpc server stopped")
+	}()
+}
+
+func (s *server) Shutdown() {
+	s.mu.Lock()
+	s.stopping.Store(true)
+	grpcServer := s.grpcServer
+	s.grpcServer = nil
+	s.listener = nil
+	activeSessions := make([]*bidiSession, 0, len(s.sessions))
+	for sess := range s.sessions {
+		activeSessions = append(activeSessions, sess)
+	}
+	s.mu.Unlock()
+
+	for _, sess := range activeSessions {
+		sess.closeWithNotify(errServerShutdown)
+	}
+
+	if grpcServer != nil {
+		grpcServer.Stop()
+	}
+
+	s.wg.Wait()
+}
+
+func NewServer(port int, myIdentity *models.Identity, serviceDiscovery ServiceDiscovery, opts ...ServerOption) Server {
+	s := &server{
+		port:     port,
+		sessions: make(map[*bidiSession]struct{}),
+		handler: &Handler{
+			port:             port,
+			myIdentity:       myIdentity,
+			serviceDiscovery: serviceDiscovery,
+		},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+// streamClient implements Client over an already-established server-side gRPC
+// bi-directional stream so the leader can ping and rebalance followers without
+// opening a second reverse connection.
+type streamClient struct {
+	session        *bidiSession
+	myIdentity     *models.Identity
+	targetIdentity *models.Identity
+	callTimeout    time.Duration
+	closed         atomic.Bool
+}
+
+func newStreamClient(session *bidiSession, myIdentity, targetIdentity *models.Identity) *streamClient {
+	return &streamClient{
+		session:        session,
+		myIdentity:     myIdentity,
+		targetIdentity: targetIdentity,
+		callTimeout:    defaultStreamClientTimout,
+	}
+}
+
+func (sc *streamClient) Close() error {
+	sc.closed.Store(true)
+	if sc.session != nil {
+		sc.session.closeWithNotify(errSessionClosed)
+	}
+	return nil
+}
+
+func (sc *streamClient) IsConnected() bool {
+	return !sc.closed.Load() && sc.session != nil && !sc.session.isClosed()
+}
+
+func (sc *streamClient) request(req *sessionMessage, opName string) error {
+	return sc.requestContext(context.Background(), req, opName)
+}
+
+func (sc *streamClient) requestContext(baseCtx context.Context, req *sessionMessage, opName string) error {
+	if !sc.IsConnected() {
+		return errSessionClosed
+	}
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if err := baseCtx.Err(); err != nil {
+		return err
+	}
+	timeout := sc.callTimeout
+	if timeout <= 0 {
+		timeout = defaultStreamClientTimout
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, timeout)
+	defer cancel()
+
+	resp, err := sc.session.request(ctx, req, opName)
+	if err != nil {
+		if errors.Is(err, errRPCTimeout) {
+			sc.session.closeWithNotify(err)
+		}
+		return err
+	}
+	if resp.Error != "" {
+		return errors.New(resp.Error)
+	}
+	if !resp.OK {
+		return fmt.Errorf("rpc %s rejected by peer", opName)
+	}
+	return nil
+}
+
+func (sc *streamClient) Ping() error {
+	return sc.request(&sessionMessage{
+		Kind: messageKindPingRequest,
+		From: sc.myIdentity,
+	}, "Ping")
+}
+
+func (sc *streamClient) Register() error {
+	return errors.New("register not supported on server-side stream client")
+}
+
+func (sc *streamClient) Reconnect() error {
+	return errors.New("reconnect not supported on server-side stream client")
+}
+
+func (sc *streamClient) Rebalance(memberNumber int, totalMembers int) error {
+	return sc.request(&sessionMessage{
+		Kind:         messageKindRebalanceRequest,
+		From:         sc.myIdentity,
+		MemberNumber: int32(memberNumber),
+		TotalMembers: int32(totalMembers),
+	}, "Rebalance")
+}
+
+func (sc *streamClient) RebalanceTopology(
+	memberNumber int,
+	totalMembers int,
+	memberIDs []string,
+	epoch uint64,
+	strategy string,
+) error {
+	return sc.RebalanceTopologyContext(context.Background(), memberNumber, totalMembers, memberIDs, epoch, strategy)
+}
+
+func (sc *streamClient) RebalanceTopologyContext(
+	ctx context.Context,
+	memberNumber int,
+	totalMembers int,
+	memberIDs []string,
+	epoch uint64,
+	strategy string,
+) error {
+	return sc.requestContext(ctx, &sessionMessage{
+		Kind:               messageKindRebalanceRequest,
+		From:               sc.myIdentity,
+		MemberNumber:       int32(memberNumber),
+		TotalMembers:       int32(totalMembers),
+		MemberIDs:          memberIDs,
+		Epoch:              epoch,
+		AssignmentStrategy: strategy,
+	}, "Rebalance")
+}
+
+func (sc *streamClient) NotifyBarrierReady(epoch uint64) error {
+	timeout := sc.callTimeout
+	if timeout <= 0 {
+		timeout = defaultStreamClientTimout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return sc.NotifyBarrierReadyContext(ctx, epoch)
+}
+
+func (sc *streamClient) NotifyBarrierReadyContext(ctx context.Context, epoch uint64) error {
+	if !sc.IsConnected() {
+		return errSessionClosed
+	}
+	return sc.session.sendWithContext(ctx, &sessionMessage{
+		Kind:  messageKindBarrierReady,
+		From:  sc.myIdentity,
+		Epoch: epoch,
+	})
+}
