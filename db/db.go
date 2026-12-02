@@ -47,6 +47,9 @@ type DB struct {
 }
 
 func NewDB(s DbSettings) *DB {
+	if s.DefaultTimeout <= 0 {
+		s.DefaultTimeout = 20 * time.Second
+	}
 	connStr := fmt.Sprintf("postgresql://%s:%s@%s/%s?sslmode=disable&connect_timeout=5", s.User, s.Password, s.Host, s.Name)
 
 	return &DB{

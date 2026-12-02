@@ -622,3 +622,56 @@ func TestKeySetDedup(t *testing.T) {
 		t.Fatal("recent key k9 must be present")
 	}
 }
+
+// TestTwoQueriesIsolation verifies that one query's terminal shard failure is
+// reported by the supervisor while the other query's already-dispatched work
+// is fully committed exactly once and its job is allowed to drain/stop rather
+// than having its channels torn down under it.
+func TestTwoQueriesIsolation(t *testing.T) {
+	// Healthy query: instant backfill of blocks 1..10, then lives on a fake sub.
+	goodSrc := &fakeSource{
+		targets:   []Target{{ID: "good/ev"}},
+		headQueue: []uint64{10, 10},
+		fetchFn:   func(_ Target, from, to uint64) ([]Record, error) { return rangeRecords(from, to), nil },
+	}
+	goodCm := newFakeCommitter()
+	goodOpts := testOptions()
+	goodRunner := NewQueryRunner("good", 1, 10, goodSrc, goodCm, goodOpts, nil)
+
+	// Failing query: its only shard fails (after a short delay so the healthy
+	// query reaches its live phase first) with zero retries.
+	badSrc := &fakeSource{
+		targets:   []Target{{ID: "bad/ev"}},
+		headQueue: []uint64{10},
+		fetchFn: func(_ Target, _, _ uint64) ([]Record, error) {
+			time.Sleep(300 * time.Millisecond)
+			return nil, errors.New("shard permanently unavailable")
+		},
+	}
+	badCm := newFakeCommitter()
+	badOpts := testOptions()
+	badOpts.MaxShardRetries = 0
+	badRunner := NewQueryRunner("bad", 1, 10, badSrc, badCm, badOpts, nil)
+
+	err := RunJobs(context.Background(), []Job{goodRunner.Run, badRunner.Run})
+	if !errors.Is(err, ErrMaxShardRetries) {
+		t.Fatalf("RunJobs error = %v, want ErrMaxShardRetries from the failing query", err)
+	}
+
+	// The healthy query must have committed every backfill block exactly once
+	// before the coordinated shutdown.
+	for b := uint64(1); b <= 10; b++ {
+		key := fmt.Sprintf("log-%d", b)
+		if n := goodCm.successCount(key); n != 1 {
+			t.Errorf("healthy query key %s committed %d times, want 1", key, n)
+		}
+	}
+	if goodCm.totalCommits() != 10 {
+		t.Errorf("healthy query commit calls = %d, want 10", goodCm.totalCommits())
+	}
+
+	// The failing query never committed anything.
+	if badCm.totalCommits() != 0 {
+		t.Errorf("failing query should have no successful commits, got %d", badCm.totalCommits())
+	}
+}
