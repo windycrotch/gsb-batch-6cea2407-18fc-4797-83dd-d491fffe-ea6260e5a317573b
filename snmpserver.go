@@ -62,8 +62,16 @@ func (server *SNMPServer) Shutdown() {
 		return
 	}
 	server.shutdownOnce.Do(func() {
+		// Flip the sign bit atomically. The remaining bits are the count of
+		// requests still in flight. Either there are none, or the last
+		// endRequest observes requestsClosing and closes drained. Deciding
+		// here -- instead of inside endRequest -- closes the window where a
+		// request drains to zero before the sign bit is set, which would
+		// otherwise leave nobody to close the channel (a lost wakeup).
 		if atomic.AddInt32(&server.requestState, requestsClosing) != requestsClosing {
 			<-server.drained
+		} else {
+			close(server.drained)
 		}
 		server.wconnStream.Shutdown()
 	})
@@ -81,6 +89,12 @@ func (server *SNMPServer) beginRequest() bool {
 	}
 }
 
+// endRequest releases one admission. The two close sites are mutually
+// exclusive: if the sign bit was set while requests were in flight, the last
+// endRequest lands on requestsClosing and closes drained here; if no request
+// was in flight when the sign bit was set, Shutdown closes drained itself.
+// An endRequest that reaches plain zero never closes, because Shutdown has
+// not yet claimed the closing transition and will observe the zero itself.
 func (server *SNMPServer) endRequest() {
 	if atomic.AddInt32(&server.requestState, -1) == requestsClosing {
 		close(server.drained)
