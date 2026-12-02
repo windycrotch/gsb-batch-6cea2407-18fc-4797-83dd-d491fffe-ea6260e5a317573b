@@ -21,3 +21,7 @@
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+# matchmaking local persistent data (matchmaking-state.json snapshots)
+/.mm-data/
+*.mm-data/

@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>围棋匹配 · 可靠收敛验证台</title>
+  <style>
+    :root { color-scheme: light; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: #f4f1ea; color: #2b2620; padding: 24px;
+    }
+    h1 { font-size: 22px; margin: 0 0 4px; }
+    .sub { color: #7a6f60; font-size: 13px; margin-bottom: 20px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+    .card {
+      background: #fffdf8; border: 1px solid #e3dccb; border-radius: 12px;
+      padding: 16px; box-shadow: 0 2px 8px rgba(80, 60, 20, .06);
+    }
+    .card h2 { font-size: 16px; margin: 0 0 12px; display: flex; align-items: center; gap: 8px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: #b9b0a0; display: inline-block; }
+    .dot.on { background: #2f9e44; box-shadow: 0 0 0 4px rgba(47,158,68,.15); }
+    label { display: block; font-size: 12px; color: #6b6152; margin: 8px 0 4px; }
+    input {
+      width: 100%; padding: 9px 10px; border: 1px solid #d6cdb8; border-radius: 8px;
+      font-size: 14px; background: #fff;
+    }
+    .row { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+    button {
+      border: 0; border-radius: 8px; padding: 9px 14px; font-size: 13px; cursor: pointer;
+      background: #3b5bdb; color: #fff; font-weight: 600;
+    }
+    button.secondary { background: #e9e3d4; color: #4a4233; }
+    button.danger { background: #e03131; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    .log {
+      margin-top: 12px; height: 220px; overflow-y: auto; background: #211d16; color: #e8e2d2;
+      border-radius: 8px; padding: 10px; font: 12px/1.55 ui-monospace, Consolas, monospace;
+      white-space: pre-wrap; word-break: break-all;
+    }
+    .log .evt { color: #8ce99a; }
+    .log .sys { color: #a5d8ff; }
+    .log .err { color: #ffa8a8; }
+    .toolbar { display: flex; gap: 10px; align-items: center; margin: 18px 0; flex-wrap: wrap; }
+    .state { font-size: 12px; color: #6b6152; }
+    .game-banner {
+      margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #ebfbee;
+      border: 1px solid #b2f2bb; color: #2b8a3e; font-weight: 600; font-size: 13px; display: none;
+    }
+  </style>
+</head>
+<body>
+  <h1>围棋服务器 · 可靠匹配收敛验证台</h1>
+  <div class="sub">
+    入队幂等 · 配对事务原子提交 · outbox 通知 · SSE 断线按 Last-Event-ID 补投。
+    打开两个用户卡片分别「入队并订阅」，再点「执行一轮配对」。
+  </div>
+
+  <div class="toolbar">
+    <button id="tickBtn">执行一轮配对 (POST /api/tick)</button>
+    <button id="stateBtn" class="secondary">刷新服务端状态</button>
+    <button id="recoverBtn" class="secondary">恢复对账 (POST /api/recover)</button>
+    <span class="state" id="stateText">状态：未查询</span>
+  </div>
+
+  <div class="grid" id="cards"></div>
+
+  <script>
+    const API = '';
+    const USERS = ['alice', 'bob', 'carol', 'dave'];
+
+    function el(tag, cls, text) {
+      const n = document.createElement(tag);
+      if (cls) n.className = cls;
+      if (text !== undefined) n.textContent = text;
+      return n;
+    }
+
+    function buildCard(userId) {
+      const card = el('div', 'card');
+      const title = el('h2');
+      const dot = el('span', 'dot');
+      dot.id = `dot-${userId}`;
+      title.appendChild(dot);
+      title.appendChild(document.createTextNode(`用户 ${userId}`));
+      card.appendChild(title);
+
+      const nameLabel = el('label', null, '显示名（可选）');
+      const nameInput = el('input');
+      nameInput.value = userId + ' 的棋士';
+      card.appendChild(nameLabel);
+      card.appendChild(nameInput);
+
+      const cursorLabel = el('label', null, 'Last-Event-ID（重连游标，一般留空自动记忆）');
+      const cursorInput = el('input');
+      cursorInput.placeholder = 'evt_...';
+      card.appendChild(cursorLabel);
+      card.appendChild(cursorInput);
+
+      const row = el('div', 'row');
+      const enqueueBtn = el('button', null, '入队（重复提交返回同一条）');
+      const subBtn = el('button', 'secondary', '订阅 SSE');
+      const closeBtn = el('button', 'danger', '断开订阅');
+      closeBtn.disabled = true;
+      row.appendChild(enqueueBtn);
+      row.appendChild(subBtn);
+      row.appendChild(closeBtn);
+      card.appendChild(row);
+
+      const banner = el('div', 'game-banner');
+      card.appendChild(banner);
+
+      const log = el('div', 'log');
+      card.appendChild(log);
+
+      const state = { es: null, lastEventId: null, eventCount: 0 };
+
+      function logLine(kind, text) {
+        const line = el('div', kind === 'evt' ? 'evt' : kind === 'err' ? 'err' : 'sys');
+        line.textContent = `[${new Date().toLocaleTimeString()}] ${text}`;
+        log.appendChild(line);
+        log.scrollTop = log.scrollHeight;
+      }
+
+      async function enqueue() {
+        try {
+          const r = await fetch(`${API}/api/enqueue`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ userId, displayName: nameInput.value }),
+          });
+          const data = await r.json();
+          logLine('sys', `入队响应 duplicated=${data.duplicated} id=${data.record && data.record.id} status=${data.record && data.record.status}`);
+        } catch (e) {
+          logLine('err', '入队失败: ' + e.message);
+        }
+      }
+
+      function subscribe() {
+        if (state.es) { logLine('sys', '已存在订阅，先断开'); return; }
+        const url = `${API}/api/events?userId=${encodeURIComponent(userId)}`;
+        const headers = {};
+        if (cursorInput.value.trim()) headers['Last-Event-ID'] = cursorInput.value.trim();
+        // EventSource 不支持自定义头，这里用 query 游标；服务端同时支持 Header。
+        const qs = cursorInput.value.trim() ? `&lastEventId=${encodeURIComponent(cursorInput.value.trim())}` : '';
+        const es = new EventSource(`${url}${qs}`);
+        state.es = es;
+        dot.classList.add('on');
+        subBtn.disabled = true;
+        closeBtn.disabled = false;
+        logLine('sys', 'SSE 已连接' + (cursorInput.value.trim() ? `，游标=${cursorInput.value.trim()}` : '（无游标，回放全部历史）'));
+
+        es.addEventListener('open', () => logLine('sys', 'SSE open'));
+        es.addEventListener('matchCompleted', (ev) => {
+          const data = JSON.parse(ev.data);
+          state.eventCount += 1;
+          state.lastEventId = ev.lastEventId || data.id;
+          cursorInput.value = state.lastEventId || '';
+          banner.style.display = 'block';
+          banner.textContent = `对局 ${data.gameId}（${data.status}）对手：${data.opponentUserId} · 本通道第 ${state.eventCount} 次完成事件`;
+          logLine('evt', `收到 matchCompleted id=${data.id} gameId=${data.gameId} userSeq=${data.userSeq} 对手=${data.opponentUserId}`);
+        });
+        es.onerror = () => {
+          if (es.readyState === EventSource.CLOSED) {
+            logLine('err', 'SSE 被关闭（服务端断开或网络中断）');
+            dot.classList.remove('on');
+            subBtn.disabled = false;
+            closeBtn.disabled = true;
+            state.es = null;
+          } else {
+            logLine('err', 'SSE 错误，浏览器将自动重连（带 Last-Event-ID）');
+          }
+        };
+      }
+
+      function closeSub() {
+        if (state.es) { state.es.close(); state.es = null; }
+        dot.classList.remove('on');
+        subBtn.disabled = false;
+        closeBtn.disabled = true;
+        logLine('sys', '已主动断开订阅（不再向该通道写入）');
+      }
+
+      enqueueBtn.addEventListener('click', enqueue);
+      subBtn.addEventListener('click', subscribe);
+      closeBtn.addEventListener('click', closeSub);
+
+      return { card, logLine };
+    }
+
+    const cardsRoot = document.getElementById('cards');
+    const cards = {};
+    USERS.forEach((u) => {
+      const built = buildCard(u);
+      cards[u] = built;
+      cardsRoot.appendChild(built.card);
+    });
+
+    async function refreshState() {
+      const r = await fetch('/api/state');
+      const data = await r.json();
+      const s = data.state;
+      document.getElementById('stateText').textContent =
+        `排队 ${s.queueCount} · 对局 ${s.gameCount} · 通知 ${s.notificationCount}（待发 ${s.pendingNotificationCount}）· 活跃通道 ${s.channels}`;
+    }
+
+    document.getElementById('tickBtn').addEventListener('click', async () => {
+      const r = await fetch('/api/tick', { method: 'POST' });
+      const data = await r.json();
+      cards.alice.logLine('sys', `tick: scanned=${data.scanned} matched=${data.matched.length} errors=${data.errors.length}`);
+      data.matched.forEach((m) => {
+        cards.alice.logLine('sys', `配对成功 ${m.userA}+${m.userB} -> game ${m.gameId}`);
+      });
+      data.errors.forEach((e) => cards.alice.logLine('err', `配对失败(将重试): ${e.userA}+${e.userB} @${e.step} ${e.message}`));
+      refreshState();
+    });
+    document.getElementById('stateBtn').addEventListener('click', refreshState);
+    document.getElementById('recoverBtn').addEventListener('click', async () => {
+      const r = await fetch('/api/recover', { method: 'POST' });
+      const data = await r.json();
+      cards.alice.logLine('sys', `recover: resetClaiming=${data.recovery.resetClaiming} dispatch=${JSON.stringify(data.recovery.dispatch)}`);
+      refreshState();
+    });
+    refreshState();
+  </script>
+</body>
+</html>

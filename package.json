@@ -4,6 +4,11 @@
   "private": true,
   "scripts": {
     "start": "node server.ts",
+    "test": "node scripts/run-tests.js",
+    "match:demo": "node examples/demo.js",
+    "match:e2e": "node examples/e2e-sse.js",
+    "match:serve": "node matchmaking/http-server.js",
+    "match:serve:socketio": "node matchmaking/socketio-server.js",
     "lint": "eslint --ext .js,.jsx,.ts,.tsx .",
     "heroku-postbuild": "cd client && yarn install && yarn run build"
   },
