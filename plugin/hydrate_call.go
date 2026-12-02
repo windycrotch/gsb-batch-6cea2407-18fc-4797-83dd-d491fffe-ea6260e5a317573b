@@ -124,6 +124,18 @@ func (h *hydrateCall) start(ctx context.Context, r *rowData, d *QueryData) *hydr
 			// so writing the delay here is safe
 			rateLimitDelay := h.rateLimit(ctx, d)
 			metadata.DelayMs = (rateLimitDelay + concurrencyDelay).Milliseconds()
+			if ctx.Err() != nil {
+				// The rate-limit wait was aborted by cancellation (the Execute was
+				// cancelled or the stream broke). MultiLimiter.Wait returned the
+				// reservations it had made, so no token is held for this call; do
+				// not start the hydrate function. Release the row's wait group
+				// (callHydrate would do it on return) and the concurrency slot
+				// acquired by canStart, so the shared limiter is immediately
+				// reusable by the next query on this connection.
+				r.wg.Done()
+				h.onFinished()
+				return
+			}
 		}
 		r.callHydrate(ctx, d, h.namedHydrateFunc, h.Config)
 		h.onFinished()

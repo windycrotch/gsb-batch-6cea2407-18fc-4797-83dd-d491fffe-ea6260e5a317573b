@@ -333,6 +333,29 @@ func (c *QueryCache) deletePages(req *setRequest) {
 	}
 }
 
+// OtherSubscriberCount returns the number of readers subscribed to the set
+// request identified by callId other than the scan's own subscriber. It lets the
+// plugin decide whether a scan whose originating stream closed can be cancelled
+// or must keep running for a query that joined the shared scan. Returns 0 when
+// there is no in-progress set request for callId.
+func (c *QueryCache) OtherSubscriberCount(callId string) int {
+	c.setRequestMapLock.RLock()
+	req, ok := c.setRequests[callId]
+	c.setRequestMapLock.RUnlock()
+	if !ok {
+		return 0
+	}
+	req.requestLock.RLock()
+	defer req.requestLock.RUnlock()
+	n := 0
+	for subscriber := range req.subscribers {
+		if subscriber != req.ownSubscriber {
+			n++
+		}
+	}
+	return n
+}
+
 // ClearForConnection removes all cache entries for the given connection
 func (c *QueryCache) ClearForConnection(ctx context.Context, connectionName string) error {
 	c.cache.invalidateTag(connectionName)

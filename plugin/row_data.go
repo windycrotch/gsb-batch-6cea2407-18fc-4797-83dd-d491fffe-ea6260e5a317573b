@@ -110,7 +110,15 @@ func (r *rowData) startAllHydrateCalls(rowDataCtx context.Context, rowQueryData 
 		if allStarted {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
+		// Wait for the next retry, but stop as soon as the query context is
+		// cancelled: otherwise a call whose dependency was skipped during
+		// cancellation would spin here forever and leak the row goroutine.
+		select {
+		case <-rowDataCtx.Done():
+			log.Printf("[INFO] startAllHydrateCalls context cancelled (%s)", r.queryData.connectionCallId)
+			return rowDataCtx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 	return nil
 }

@@ -396,13 +396,42 @@ func (p *Plugin) executeForConnection(streamContext context.Context, req *proto.
 	// NOTE: write this back to the executeData so it is passed into QueryData
 	executeData.CacheEnabled = cacheEnabled
 
-	//  if cache NOT disabled, create a fresh context for this scan
+	// The scan context controls row building and hydrate rate-limit waits.
+	//
+	// With the cache disabled the scan runs on the stream context directly, so
+	// a client cancel or a broken stream cancels every wait.
+	//
+	// With the cache enabled the scan deliberately runs on a context detached
+	// from the stream: a scan is a shared cache Set that a query which joined
+	// the same pending scan keeps reading after the originating query's stream
+	// closes (see TestQueryCache_ScanGoesOnWhenItsOwnQueryClosesAndAnotherJoined).
+	// The detached context is still cancelled when the originating stream ends
+	// and no OTHER subscriber needs the scan, which makes the cancellation
+	// signal reach row building and hydrate waits instead of leaving a scan
+	// blocked on a rate limit and holding tokens/slots until it runs to
+	// completion. The cancel func is also used by the cache path when a set
+	// request loses its last subscriber.
 	ctx := streamContext
 	var cancel context.CancelFunc
 	if cacheEnabled {
-		// get a fresh context which includes telemetry data and logger
-		ctx, cancel = context.WithCancel(context.Background())
+		var scanCtx context.Context
+		scanCtx, cancel = context.WithCancel(context.Background())
+		ctx = scanCtx
 		defer cancel()
+		// Capture the Done channel as a value so the watcher never reads the
+		// ctx variable that buildExecuteContext reassigns below.
+		scanDone := scanCtx.Done()
+		streamDone := streamContext.Done()
+		go func() {
+			select {
+			case <-scanDone:
+				return
+			case <-streamDone:
+			}
+			if p.queryCache.OtherSubscriberCount(connectionCallId) == 0 {
+				cancel()
+			}
+		}()
 	}
 	ctx = p.buildExecuteContext(ctx, req, logger)
 
