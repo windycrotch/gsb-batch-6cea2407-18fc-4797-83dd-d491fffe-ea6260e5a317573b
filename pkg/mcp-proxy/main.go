@@ -166,6 +166,14 @@ func Run(
 			return fmt.Errorf("failed to create proxy backend: %w", err)
 		}
 	}
+	// The backend supervisor owns the stdio generations and their MCP
+	// clients. Close it when Run returns (signal shutdown or an early
+	// configuration failure) so child processes and pipes are reaped.
+	defer func() {
+		if closeErr := be.Close(); closeErr != nil {
+			logger.Debug("failed to close backend", zap.Error(closeErr))
+		}
+	}()
 
 	// Convert headers slice to map and integrate bearer token
 	proxyHeadersMap := http.Header{}

@@ -134,7 +134,9 @@ func TestProxyBackendRun(t *testing.T) {
 	pb := NewProxyBackend(logger, cmd)
 	defer pb.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// The first `go run` may compile the fixture; allow generous startup time
+	// so the assertion does not depend on host CPU contention.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 
 	handler, err := pb.Run(ctx)
 	require.NoError(t, err, "Run should not return error")
