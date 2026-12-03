@@ -1,0 +1,152 @@
+# Cancel / pull / report interleaving reproduction scenario.
+#
+# Usage (VS Code REST Client or `curl`):
+#   1. Start the stack, e.g. `docker compose -f deployments/docker-compose/docker-compose.yml up -d`
+#      or run the server locally with configs/config.example.yml copied to configs/config.yml.
+#   2. Register a user + device and obtain a 3rd-party Basic credential and a
+#      mobile Bearer token (see api/requests.http and api/mobile.http).
+#   3. Replace the variables below and execute the requests IN ORDER. The order
+#      is the interesting part: the device pulls the message BEFORE the cancel
+#      lands, exactly like the production race.
+#
+# The same sequence is encoded as deterministic automated tests in
+# internal/sms-gateway/modules/messages/cancel_consistency_test.go and
+# mobile_batch_http_test.go (sqlite + in-memory cache, no external services).
+
+@baseUrl=http://localhost:8080
+@credentials=USER:PASSWORD
+@mobileToken=DEVICE_TOKEN
+@phone=+79990001234
+@cancelledId=race-cancelled-0001
+@normalId=race-normal-0002
+
+### 0. Health
+GET {{baseUrl}}/3rdparty/v1/health HTTP/1.1
+
+### 1. User enqueues TWO messages to the same device (third-party API).
+# Capture the returned `id` (here pinned to the variables above by sending
+# "id" explicitly; the server honors a client-supplied ext ID).
+POST {{baseUrl}}/3rdparty/v1/messages?skipPhoneValidation=true HTTP/1.1
+Content-Type: application/json
+Authorization: Basic {{credentials}}
+
+{
+  "id": "{{cancelledId}}",
+  "textMessage": { "text": "this one will be cancelled" },
+  "phoneNumbers": ["{{phone}}"],
+  "withDeliveryReport": true
+}
+
+###
+POST {{baseUrl}}/3rdparty/v1/messages?skipPhoneValidation=true HTTP/1.1
+Content-Type: application/json
+Authorization: Basic {{credentials}}
+
+{
+  "id": "{{normalId}}",
+  "textMessage": { "text": "this one is normal" },
+  "phoneNumbers": ["{{phone}}"],
+  "withDeliveryReport": true
+}
+
+### 2. Device pulls pending messages BEFORE the cancel (the race setup).
+# Expect: both ids present with state "Pending".
+GET {{baseUrl}}/mobile/v1/message HTTP/1.1
+Authorization: Bearer {{mobileToken}}
+
+### 3. User cancels the first message.
+# Expect: 200 with state "Cancelling" (the immediate intermediate state).
+DELETE {{baseUrl}}/3rdparty/v1/messages/{{cancelledId}} HTTP/1.1
+Authorization: Basic {{credentials}}
+
+### 4. User queries the cancelled message immediately.
+# Expect: state "Cancelling" (never the old cached "Pending").
+GET {{baseUrl}}/3rdparty/v1/messages/{{cancelledId}} HTTP/1.1
+Authorization: Basic {{credentials}}
+
+### 5. Device pulls again after the cancel committed.
+# FIXED behavior: only {{normalId}} is returned; {{cancelledId}} is absent.
+# (Before the fix the query included "Cancelling" rows, so the device could
+#  take the cancelled message as sendable work.)
+GET {{baseUrl}}/mobile/v1/message HTTP/1.1
+Authorization: Bearer {{mobileToken}}
+
+### 6. Device reports a MIXED batch: the already-pulled cancelled message claims
+#    "Sent", alongside the normal message claiming "Sent".
+# FIXED behavior: HTTP 200 with per-item results; the first entry is
+# accepted=false, code="cancellation_locked", state="Cancelling"; the second is
+# accepted=true, state="Sent"; header X-Batch-Rejected-Count: 1.
+# Before the fix both rows were overwritten and the endpoint returned 204 with
+# no way for the caller to see the rejected entry.
+PATCH {{baseUrl}}/mobile/v1/message HTTP/1.1
+Authorization: Bearer {{mobileToken}}
+Content-Type: application/json
+
+[
+  {
+    "id": "{{cancelledId}}",
+    "state": "Sent",
+    "recipients": [ { "phoneNumber": "{{phone}}", "state": "Sent" } ],
+    "states": {
+      "Processed": "2026-12-03T10:00:00Z",
+      "Sent": "2026-12-03T10:00:01Z"
+    }
+  },
+  {
+    "id": "{{normalId}}",
+    "state": "Sent",
+    "recipients": [ { "phoneNumber": "{{phone}}", "state": "Sent" } ],
+    "states": {
+      "Processed": "2026-12-03T10:00:00Z",
+      "Sent": "2026-12-03T10:00:01Z"
+    }
+  }
+]
+
+### 7. User queries both messages after the batch.
+# Expect: cancelled -> "Cancelling" (NOT "Sent"); normal -> "Sent".
+GET {{baseUrl}}/3rdparty/v1/messages/{{cancelledId}} HTTP/1.1
+Authorization: Basic {{credentials}}
+
+###
+GET {{baseUrl}}/3rdparty/v1/messages/{{normalId}} HTTP/1.1
+Authorization: Basic {{credentials}}
+
+### 8. List totals must be fresh (check X-Total-Count).
+# Expect: state=Pending -> 0; state=Cancelling -> 1; state=Sent -> 1;
+#         state=Cancelled -> 0 (until step 9).
+GET {{baseUrl}}/3rdparty/v1/messages?state=Pending HTTP/1.1
+Authorization: Basic {{credentials}}
+
+###
+GET {{baseUrl}}/3rdparty/v1/messages?state=Cancelling HTTP/1.1
+Authorization: Basic {{credentials}}
+
+###
+GET {{baseUrl}}/3rdparty/v1/messages?state=Sent HTTP/1.1
+Authorization: Basic {{credentials}}
+
+### 9. Device confirms the cancellation (e.g. it handled the
+#    message_cancelled push/SSE event and aborted the send).
+# Expect: allAccepted=true; the message converges to "Cancelled".
+PATCH {{baseUrl}}/mobile/v1/message HTTP/1.1
+Authorization: Bearer {{mobileToken}}
+Content-Type: application/json
+
+[
+  {
+    "id": "{{cancelledId}}",
+    "state": "Cancelled",
+    "recipients": [ { "phoneNumber": "{{phone}}", "state": "Cancelled" } ],
+    "states": { "Cancelled": "2026-12-03T10:05:00Z" }
+  }
+]
+
+### 10. Final user query + totals.
+# Expect: cancelled -> "Cancelled"; state=Cancelled total -> 1.
+GET {{baseUrl}}/3rdparty/v1/messages/{{cancelledId}} HTTP/1.1
+Authorization: Basic {{credentials}}
+
+###
+GET {{baseUrl}}/3rdparty/v1/messages?state=Cancelled HTTP/1.1
+Authorization: Basic {{credentials}}

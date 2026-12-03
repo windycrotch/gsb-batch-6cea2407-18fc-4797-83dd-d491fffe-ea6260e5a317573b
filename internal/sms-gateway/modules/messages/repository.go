@@ -94,8 +94,14 @@ func (r *Repository) list(filter SelectFilter, options SelectOptions) ([]message
 }
 
 func (r *Repository) listPending(deviceID string, order Order) ([]messageModel, error) {
+	// Only Pending messages are offered to devices as sendable work. A
+	// Cancelling row has already had its cancellation accepted by the user
+	// (the conditional Pending -> Cancelling update committed); returning it
+	// here would let a device take a cancelled message and send it. Cancellation
+	// delivery to the device happens through the cancellation event, and the
+	// device converges the row to Cancelled via a state report.
 	messages, err := r.find(
-		*new(SelectFilter).WithDeviceID(deviceID).WithState(ProcessingStatePending).WithState(ProcessingStateCancelling),
+		*new(SelectFilter).WithDeviceID(deviceID).WithState(ProcessingStatePending),
 		*new(SelectOptions).IncludeContent().IncludeRecipients().WithLimit(maxPendingBatch).WithOrderBy(order),
 	)
 	if err != nil {
@@ -157,11 +163,33 @@ func (r *Repository) loadCreatedAt(message *messageModel) error {
 	return nil
 }
 
-func (r *Repository) UpdateState(message *messageModel) error {
+// ApplyReport persists a device-reported state transition together with its
+// state history and recipient states.
+//
+// The messages.state write is conditional on the state the service read
+// (`message.State`), so a report that was decided against a stale snapshot
+// cannot overwrite a concurrent transition - in particular a cancellation
+// that committed while the report was in flight. When the conditional update
+// matches no row the method returns (false, nil) and the caller must re-read
+// the message and classify the outcome again.
+//
+// On success `message.State` is updated to next so the caller can build the
+// cached domain state from the same model.
+func (r *Repository) ApplyReport(message *messageModel, next ProcessingState) (bool, error) {
 	err := r.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(message).Select("State").Updates(message).Error; err != nil {
-			return err
+		// Guard the state transition itself: only advance when the row is still
+		// in the state the decision was based on.
+		res := tx.Model((*messageModel)(nil)).
+			Where("id = ? AND state = ?", message.ID, message.State).
+			Update("state", next)
+		if res.Error != nil {
+			return fmt.Errorf("failed to update message state: %w", res.Error)
 		}
+		if res.RowsAffected == 0 {
+			return ErrStateConflict
+		}
+
+		message.State = next
 
 		for _, v := range message.States {
 			v.MessageID = message.ID
@@ -184,11 +212,14 @@ func (r *Repository) UpdateState(message *messageModel) error {
 		return nil
 	})
 
+	if errors.Is(err, ErrStateConflict) {
+		return false, nil
+	}
 	if err != nil {
-		return fmt.Errorf("failed to update message state: %w", err)
+		return false, fmt.Errorf("failed to apply message state report: %w", err)
 	}
 
-	return nil
+	return true, nil
 }
 
 func (r *Repository) HashProcessed(ctx context.Context, ids []uint64) (int64, error) {
@@ -210,16 +241,56 @@ func (r *Repository) HashProcessed(ctx context.Context, ids []uint64) (int64, er
 	return res.RowsAffected, nil
 }
 
+// CancelMessage atomically moves a Pending message to Cancelling and records
+// the transition in the state history and recipient states. The conditional
+// UPDATE is the linearization point: only a message still Pending is
+// cancelled, so a concurrent device report that already moved the message out
+// of Pending makes the cancellation fail with ErrMessageNotPending instead of
+// racing with the report.
 func (r *Repository) CancelMessage(userID string, id string) error {
-	res := r.db.Model((*messageModel)(nil)).
-		Where("ext_id = ? AND state = ? AND user_id = ?", id, ProcessingStatePending, userID).
-		Update("state", ProcessingStateCancelling)
-	if res.Error != nil {
-		return fmt.Errorf("failed to cancel message: %w", res.Error)
+	err := r.db.Transaction(func(tx *gorm.DB) error {
+		res := tx.Model((*messageModel)(nil)).
+			Where("ext_id = ? AND state = ? AND user_id = ?", id, ProcessingStatePending, userID).
+			Update("state", ProcessingStateCancelling)
+		if res.Error != nil {
+			return fmt.Errorf("failed to cancel message: %w", res.Error)
+		}
+		if res.RowsAffected == 0 {
+			return ErrMessageNotPending
+		}
+
+		var message messageModel
+		if err := tx.Select("id").
+			Where("ext_id = ? AND user_id = ?", id, userID).
+			Take(&message).Error; err != nil {
+			return fmt.Errorf("failed to load cancelled message: %w", err)
+		}
+
+		// Record the Cancelling transition in the history. The unique index on
+		// (message_id, state) makes this idempotent for retries.
+		history := messageStateModel{
+			MessageID: message.ID,
+			State:     ProcessingStateCancelling,
+			UpdatedAt: time.Now(),
+		}
+		if err := tx.Model(&history).Clauses(clause.OnConflict{DoNothing: true}).
+			Create(&history).Error; err != nil {
+			return fmt.Errorf("failed to record cancellation state: %w", err)
+		}
+
+		// All recipients share the cancellation until the device confirms.
+		if err := tx.Model((*messageRecipientModel)(nil)).
+			Where("message_id = ? AND state = ?", message.ID, ProcessingStatePending).
+			Update("state", ProcessingStateCancelling).Error; err != nil {
+			return fmt.Errorf("failed to update recipient states on cancel: %w", err)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	if res.RowsAffected == 0 {
-		return ErrMessageNotPending
-	}
+
 	return nil
 }
 

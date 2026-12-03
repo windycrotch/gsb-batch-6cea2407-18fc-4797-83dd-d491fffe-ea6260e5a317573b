@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	cacheImpl "github.com/go-core-fx/cachefx/cache"
@@ -27,6 +28,12 @@ type countCache struct {
 	storage cacheImpl.Cache
 	group   singleflight.Group
 	logger  *zap.Logger
+
+	// generation namespaces cached totals. Every message mutation advances
+	// it, so keys written before the mutation become unreachable and the
+	// next Count reloads the total from the database instead of serving a
+	// stale one. Entries under old generations expire via their TTL.
+	generation atomic.Int64
 }
 
 func newCountCache(config Config, storage cacheImpl.Cache, logger *zap.Logger) *countCache {
@@ -38,13 +45,27 @@ func newCountCache(config Config, storage cacheImpl.Cache, logger *zap.Logger) *
 	}
 }
 
+// key builds the storage key for a filter hash under the current generation.
+func (c *countCache) key(hash string) string {
+	return countCacheKey(hash) + ":g" + strconv.FormatInt(c.generation.Load(), 10)
+}
+
+// Invalidate drops all cached list totals by advancing the generation. It is
+// called after every message mutation (enqueue, cancel, state report) so a
+// total observed after a state change can never come from a pre-change entry.
+// It never touches the cache backend and therefore cannot fail or introduce a
+// new error path.
+func (c *countCache) Invalidate() {
+	c.generation.Add(1)
+}
+
 // Count returns the list total stored for hash. A hit is reported only when
 // this call read the value from the cache; concurrent misses share a single
 // fetch instead of repeating it for every caller. A non-positive TTL disables
 // storage while keeping the coalescing, so no total can outlive its freshness
 // window.
 func (c *countCache) Count(hash string, fetch func() (int64, error)) (int64, bool, error) {
-	key := countCacheKey(hash)
+	key := c.key(hash)
 
 	if total, ok := c.readLogged(key); ok {
 		return total, true, nil

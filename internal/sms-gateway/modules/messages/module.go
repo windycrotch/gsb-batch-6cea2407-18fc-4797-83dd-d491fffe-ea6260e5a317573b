@@ -2,6 +2,7 @@ package messages
 
 import (
 	cacheFactory "github.com/android-sms-gateway/server/internal/sms-gateway/cache"
+	"github.com/android-sms-gateway/server/internal/sms-gateway/modules/events"
 	"github.com/capcom6/go-infra-fx/db"
 	"github.com/go-core-fx/cachefx/cache"
 	"github.com/go-core-fx/logger"
@@ -18,6 +19,11 @@ func Module() fx.Option {
 			},
 			func(config Config) QueueConfig {
 				return config.Queue
+			},
+			// Adapt the concrete event service to the narrow notifier interface
+			// the message service depends on.
+			func(eventsSvc *events.Service) EventNotifier {
+				return eventsSvc
 			},
 			fx.Private,
 		),

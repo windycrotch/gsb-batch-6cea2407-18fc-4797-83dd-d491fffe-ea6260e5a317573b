@@ -23,12 +23,19 @@ type EnqueueOptions struct {
 	SkipPhoneValidation bool
 }
 
+// EventNotifier publishes queue/cancellation notifications to devices. The
+// concrete *events.Service satisfies it; the narrow interface keeps the
+// consistency logic testable without booting the whole event/push graph.
+type EventNotifier interface {
+	Notify(userID string, deviceID *string, event events.Event) error
+}
+
 type Service struct {
 	config Config
 
 	limiter   *Limiter
 	messages  *Repository
-	eventsSvc *events.Service
+	eventsSvc EventNotifier
 
 	metrics       *metrics
 	cache         *stateCache
@@ -44,7 +51,7 @@ func NewService(
 
 	limiter *Limiter,
 	messages *Repository,
-	eventsSvc *events.Service,
+	eventsSvc EventNotifier,
 
 	metrics *metrics,
 	cache *stateCache,
@@ -93,20 +100,79 @@ func (s *Service) SelectPending(deviceID string, order Order) ([]Message, error)
 	return slices.MapOrError(messages, messageToDomain) //nolint:wrapcheck // already wrapped
 }
 
+// ApplyStateBatch applies a device state-report batch item by item. Each entry
+// is independent: a failure or a state-machine rejection for one message is
+// recorded in its BatchItemResult and never prevents the other entries from
+// being persisted. The returned slice has the same length and order as input.
+func (s *Service) ApplyStateBatch(device *devices.Device, inputs []MessageStateInput) []BatchItemResult {
+	results := make([]BatchItemResult, 0, len(inputs))
+	for _, input := range inputs {
+		results = append(results, s.applyState(device, input))
+	}
+
+	return results
+}
+
+// UpdateState applies a single device state report. It is kept as the
+// single-item entry point; the batch endpoint uses ApplyStateBatch so the
+// caller receives per-item acceptance details. A report rejected by the
+// cancellation state machine returns an error wrapping ErrStateReportRejected.
 func (s *Service) UpdateState(device *devices.Device, message MessageStateInput) error {
+	result := s.applyState(device, message)
+	if result.Accepted {
+		return nil
+	}
+
+	if result.Code == BatchRejectNotFound {
+		return ErrMessageNotFound
+	}
+
+	return fmt.Errorf("%w: %s", ErrStateReportRejected, result.Reason)
+}
+
+// applyState loads the message, runs the cancellation state machine and
+// persists only accepted transitions. All failures are captured in the result
+// instead of panicking or aborting the surrounding batch.
+func (s *Service) applyState(device *devices.Device, message MessageStateInput) BatchItemResult {
+	result := BatchItemResult{ID: message.ID}
+
 	existing, err := s.messages.get(
 		*new(SelectFilter).WithExtID(message.ID).WithDeviceID(device.ID),
 		*new(SelectOptions).IncludeContent(),
 	)
 	if err != nil {
-		return err
+		if errors.Is(err, ErrMessageNotFound) {
+			result.Code = BatchRejectNotFound
+			result.Reason = "message not found for this device"
+			return result
+		}
+
+		s.logger.Error("failed to load message for state update",
+			zap.String("message_id", message.ID),
+			zap.String("device_id", device.ID),
+			zap.Error(err),
+		)
+		result.Code = BatchRejectInternal
+		result.Reason = err.Error()
+		return result
 	}
 
-	if message.State == ProcessingStatePending {
-		message.State = ProcessingStateProcessed
+	// The current state is the database truth at the start of the decision.
+	result.State = existing.State
+
+	next, accepted, code, reason := resolveReportedState(existing.State, message.State)
+	if !accepted {
+		// Never write the rejected report. Drop the cached entry so the next
+		// user query reloads the protected cancellation state from the database
+		// instead of possibly serving a payload assembled from the report.
+		s.invalidateStateCache(device.UserID, existing.ExtID)
+
+		result.Accepted = false
+		result.Code = code
+		result.Reason = reason
+		return result
 	}
 
-	existing.State = message.State
 	existing.States = lo.MapToSlice(
 		message.States,
 		func(key string, value time.Time) messageStateModel {
@@ -120,27 +186,69 @@ func (s *Service) UpdateState(device *devices.Device, message MessageStateInput)
 	)
 	existing.Recipients = s.recipientsStateToModel(message.Recipients, existing.IsHashed)
 
-	if updErr := s.messages.UpdateState(&existing); updErr != nil {
-		return updErr
+	persisted, applyErr := s.messages.ApplyReport(&existing, next)
+	if applyErr != nil {
+		s.logger.Error("failed to persist message state",
+			zap.String("message_id", existing.ExtID),
+			zap.String("requested_state", string(message.State)),
+			zap.Error(applyErr),
+		)
+		result.Code = BatchRejectInternal
+		result.Reason = applyErr.Error()
+		return result
 	}
 
-	state, err := existing.toStateDomain()
-	if err != nil {
-		return err
+	if !persisted {
+		// The row changed between read and the conditional write (for example
+		// a cancellation committed concurrently). Re-read the truth and report
+		// the entry as not accepted rather than forcing the stale transition.
+		fresh, reloadErr := s.messages.get(
+			*new(SelectFilter).WithExtID(message.ID).WithDeviceID(device.ID),
+			*new(SelectOptions).IncludeContent(),
+		)
+		if reloadErr == nil {
+			result.State = fresh.State
+		}
+		s.invalidateStateCache(device.UserID, existing.ExtID)
+
+		result.Code = BatchRejectContended
+		result.Reason = "message state changed concurrently; report not applied"
+		return result
 	}
 
-	if cacheErr := s.cache.Set(
-		context.Background(),
-		device.UserID,
-		existing.ExtID,
-		state,
-	); cacheErr != nil {
-		s.logger.Warn("failed to cache message", zap.String("id", existing.ExtID), zap.Error(cacheErr))
-	}
+	// Refresh the cached state from a full reload so user queries observe the
+	// persisted transition (including relations and history) immediately.
+	s.refreshStateCache(device.UserID, existing.ExtID)
+	// The transition changes state-filtered list totals; drop cached totals so
+	// a list polled before this report cannot serve a stale count.
+	s.countCache.Invalidate()
 	s.hashingWorker.Enqueue(existing.ID)
 	s.metrics.IncTotal(string(existing.State))
 
-	return nil
+	result.Accepted = true
+	result.State = existing.State
+
+	return result
+}
+
+// invalidateStateCache best-effort removes a single message state entry.
+// Cache failures are logged and never affect the state transition result:
+// the database remains the source of truth and the cache TTL bounds staleness.
+func (s *Service) invalidateStateCache(userID, id string) {
+	if cacheErr := s.cache.Delete(context.Background(), userID, id); cacheErr != nil {
+		s.logger.Warn("failed to invalidate message cache", zap.String("id", id), zap.Error(cacheErr))
+	}
+}
+
+// refreshStateCache drops the previous cache entry and repopulates it from the
+// database via GetState, which performs the full relation load and caches the
+// resulting domain state.
+func (s *Service) refreshStateCache(userID, id string) {
+	s.invalidateStateCache(userID, id)
+
+	if _, cacheErr := s.GetState(userID, id); cacheErr != nil {
+		s.logger.Warn("failed to refresh cached message state", zap.String("id", id), zap.Error(cacheErr))
+	}
 }
 
 func (s *Service) SelectStates(
@@ -230,6 +338,10 @@ func (s *Service) CancelMessage(userID string, id string) (*MessageState, error)
 		return nil, cancelErr
 	}
 
+	// The state change moves the row between state-filtered totals; drop all
+	// cached list totals so the next list query is not served a stale count.
+	s.countCache.Invalidate()
+
 	if cacheErr := s.cache.Delete(context.Background(), userID, id); cacheErr != nil {
 		s.logger.Warn("failed to invalidate message cache", zap.String("id", id), zap.Error(cacheErr))
 	}
@@ -272,6 +384,9 @@ func (s *Service) Enqueue(
 	if insErr := s.messages.Insert(msg); insErr != nil {
 		return nil, insErr
 	}
+
+	// A new row changes every unfiltered and state-filtered total.
+	s.countCache.Invalidate()
 
 	state, err := msg.toStateDomain()
 	if err != nil {
