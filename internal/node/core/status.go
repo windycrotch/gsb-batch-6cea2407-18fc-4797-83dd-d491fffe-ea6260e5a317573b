@@ -46,15 +46,21 @@ func (c *Core) ProvideStatus(name string, fn func() any) {
 	c.providers[name] = fn
 }
 
-// Status builds the live snapshot (daemon side).
+// Status builds the live snapshot (daemon side). Every row is captured in
+// one lock acquisition from the same phaseView, so Connected, Reported,
+// map/players and the server name can never disagree about the instant.
 func (c *Core) Status(version, built string) Status {
 	st := Status{Version: version, Built: built, Modules: c.modules, Module: map[string]json.RawMessage{}}
 	c.mu.Lock()
 	for _, e := range c.containers {
+		// the snapshot reports the CURRENT run only: before the egg reports
+		// there is deliberately no name, map or player count inherited from
+		// a previous connection or a previous run
 		st.Containers = append(st.Containers, ContainerStatus{
 			Name: e.c.Name, Image: e.c.Image, Volume: e.c.Volume, Ports: e.c.Ports,
-			Connected: e.sock != nil && e.sock.connected(), EggBuilt: e.egg.Built,
-			Reported: e.reported, Map: e.state.Map, Server: e.state.Name, Players: e.state.Players, Up: e.state.Up,
+			Connected: e.connected, EggBuilt: e.egg.Built,
+			Reported: e.phase == PhaseReported, Map: e.state.Map, Server: e.state.Name,
+			Players: e.state.Players, Up: e.state.Up,
 		})
 	}
 	c.mu.Unlock()

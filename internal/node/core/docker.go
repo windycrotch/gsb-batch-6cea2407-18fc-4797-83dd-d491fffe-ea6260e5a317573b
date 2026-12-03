@@ -39,12 +39,13 @@ type EventKind int
 const (
 	Start        EventKind = iota // container running (also emitted on reconcile)
 	Die                           // container gone
+	Destroy                       // container removed: its memory must be forgotten
 	EggConnected                  // the egg opened its socket connection
 	EggGone                       // the egg's connection dropped
 )
 
 func (k EventKind) String() string {
-	return [...]string{"start", "die", "egg-connected", "egg-gone"}[k]
+	return [...]string{"start", "die", "destroy", "egg-connected", "egg-gone"}[k]
 }
 
 // Event is delivered to subscribers.
@@ -227,7 +228,7 @@ func (d *mobyDocker) Events(ctx context.Context, images []string) (<-chan Event,
 	errc := make(chan error, 1)
 	f := client.Filters{}
 	f.Add("type", "container")
-	f.Add("event", "start", "die")
+	f.Add("event", "start", "die", "destroy")
 	res := d.cli.Events(ctx, client.EventsListOptions{Filters: f})
 	go func() {
 		defer close(out)
@@ -256,13 +257,19 @@ func (d *mobyDocker) Events(ctx context.Context, images []string) (<-chan Event,
 						code = n
 					}
 				}
-				if m.Action == events.ActionStart {
+				switch m.Action {
+				case events.ActionStart:
 					kind = Start
 					if full, err := d.Inspect(ctx, m.Actor.ID); err == nil {
 						c = full
 					}
+				case events.ActionDestroy:
+					// a destroy carries no inspectable container and no
+					// exit code; the name attribute is all there is
+					kind = Destroy
+					code = -1
 				}
-				if !ImageMatches(c.Image, images) {
+				if kind != Destroy && !ImageMatches(c.Image, images) {
 					continue // an id that turned out to be someone else's container
 				}
 				select {

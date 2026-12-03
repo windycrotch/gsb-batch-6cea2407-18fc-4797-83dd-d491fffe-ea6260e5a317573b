@@ -39,12 +39,15 @@ type Core struct {
 
 	mu         sync.Mutex
 	containers map[string]*entry
-	// names is the last name each server reported, kept across restarts.
-	// A container is up for a second or two before its egg connects and
-	// asks the engine what the server is called, so "server up" would
-	// otherwise never carry a name: the one from the last run is the same
-	// server, unless somebody renamed it in between.
+	// names is the last name each server reported, kept across restarts of
+	// the SAME container. A container is up for a second or two before its
+	// egg connects and asks the engine what the server is called, so
+	// "server up" would otherwise never carry a name: the one from the last
+	// run is the same server, unless somebody renamed it in between. The map
+	// is keyed by container name (a panel uuid), so a remembered name can
+	// never follow a different container, and it is deleted on Destroy.
 	names     map[string]string
+	nextGen   int // every container (re)start takes a fresh generation
 	subs      map[int]chan Event
 	nextSub   int
 	handlers  map[proto.Type][]Handler
@@ -52,14 +55,44 @@ type Core struct {
 	remote    *Status
 	notifiers []chan Notice
 	synced    bool // first reconcile done; servers found before it were already up
+	closed    bool // Run returned: late socket callbacks must do nothing
+}
+
+// Phase is where one container sits on the lifecycle axis. It is the single
+// source of truth that status, top and the snapshots derive from, so a
+// container can never show "online" after its egg left or carry one run's
+// numbers into the next run.
+type Phase int
+
+const (
+	// PhaseStarting: the container exists but its egg has not connected yet.
+	PhaseStarting Phase = iota
+	// PhaseConnected: the egg is on the socket, no server.state arrived yet.
+	PhaseConnected
+	// PhaseReported: the current connection sent at least one server.state.
+	PhaseReported
+)
+
+func (p Phase) String() string {
+	return [...]string{"starting", "connected", "reported"}[p]
 }
 
 type entry struct {
-	c        Container
-	sock     *sockServer
-	egg      proto.Hello // the egg's hello (version, build stamp)
-	state    proto.ServerState
-	reported bool // the egg sent a server.state at all (old images never do)
+	c    Container
+	sock *sockServer
+	// gen identifies this run of the container. A socket opened for an
+	// earlier generation is fenced off when its callbacks land, so a dying
+	// connection cannot overwrite the fresh entry built after a restart.
+	gen int
+	// connID identifies the live egg connection within this generation. It
+	// increments on every accept, so a slow old connection can never clear
+	// the state of the connection that replaced it.
+	connID int
+
+	egg       proto.Hello // the live egg's hello (version, build stamp)
+	phase     Phase
+	state     proto.ServerState // the live connection's last server.state
+	connected bool              // the egg is on the socket right now
 	// why the container is expected to go away, and until when the guess
 	// holds: a restart the node asked for, or a crash the egg reported on
 	// its way out
@@ -69,14 +102,15 @@ type entry struct {
 	crashCode   int
 }
 
-// setEgg remembers the egg's hello for status and doctor.
-func (c *Core) setEgg(container string, h proto.Hello) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if e, ok := c.containers[container]; ok {
-		e.egg = h
-		e.reported = false // a fresh connection: wait for its own state
-	}
+// phaseView is the immutable answer a lifecycle callback carries back out
+// of the lock, so the socket emits its event against the exact container
+// facts it transitioned, never a newer run's.
+type phaseView struct {
+	container Container
+	phase     Phase
+	connected bool
+	state     proto.ServerState
+	egg       proto.Hello
 }
 
 // Notice is a fact one module publishes for others (alerts, crashes,
@@ -129,17 +163,75 @@ var NoticeKinds = []struct{ Kind, Desc string }{
 // Notify publishes a notice to every OnNotify listener. Each listener gets
 // notices in order on its own goroutine; a listener 256 behind drops them
 // rather than blocking the publisher.
+//
+// The server label is resolved against the container's CURRENT run only:
+// the name the live connection reported wins, then the name remembered for
+// this same container. A container that no longer exists resolves to no
+// name rather than borrowing one, so a notice about a fresh container can
+// never be labelled with a deleted predecessor's data.
 func (c *Core) Notify(kind, container string, fields map[string]any) {
 	n := Notice{Kind: kind, Container: container, Fields: fields, Time: time.Now()}
 	c.mu.Lock()
 	if e, ok := c.containers[container]; ok {
-		n.Server = e.state.Name // so a listener can say which server, not which uuid
-	}
-	if n.Server == "" {
-		n.Server = c.names[container] // what it was called last time it ran
+		n.Server = e.state.Name
+		if n.Server == "" {
+			n.Server = c.names[container] // what it was called last time it ran
+		}
 	}
 	c.mu.Unlock()
 	c.notify(n)
+}
+
+func (e *entry) view() phaseView {
+	return phaseView{
+		container: e.c, phase: e.phase, connected: e.connected,
+		state: e.state, egg: e.egg,
+	}
+}
+
+// onHello is a new egg connection's first word. It starts a clean
+// connection state: the previous connection's map, players and name are
+// dropped, and nothing from an earlier generation can touch a newer entry.
+// It returns the view the socket emits EggConnected from, or false when the
+// generation is stale (the container already restarted or went away).
+func (c *Core) onHello(container string, gen, connID int, h proto.Hello) (phaseView, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.containers[container]
+	if !ok || e.gen != gen {
+		return phaseView{}, false
+	}
+	e.connID = connID
+	e.egg = h
+	e.connected = true
+	e.phase = PhaseConnected
+	e.state = proto.ServerState{} // wait for this connection's own report
+	return e.view(), true
+}
+
+// onDisconnect marks the egg gone and clears everything only this
+// connection was allowed to own. A newer connection replacing this one is
+// left untouched; an earlier generation cannot clear the new run's state.
+func (c *Core) onDisconnect(container string, gen, connID int) (phaseView, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.containers[container]
+	if !ok || e.gen != gen || e.connID != connID {
+		return phaseView{}, false
+	}
+	e.connected = false
+	e.phase = PhaseStarting
+	e.egg = proto.Hello{}
+	e.state = proto.ServerState{}
+	return e.view(), true
+}
+
+// onCrash records that the live egg reported a crash on its way out, so the
+// stop notice a moment later can say so. Called with the lock held.
+func (c *Core) onCrashLocked(container string, gen int, exit int) {
+	if e, ok := c.containers[container]; ok && e.gen == gen {
+		e.crashedAt, e.crashCode = time.Now(), exit
+	}
 }
 
 // notify fans one ready-made notice out to the listeners.
@@ -169,8 +261,9 @@ func (c *Core) OnNotify(fn func(Notice)) {
 	}()
 }
 
-// State is the last server.state the container's egg reported; reported
-// is false until one arrived (an old image never sends any).
+// State is the last server.state the CURRENT egg connection reported;
+// reported is false until one arrived on this connection (an old image
+// never sends any, and a reconnect starts reported=false again).
 func (c *Core) State(container string) (st proto.ServerState, reported bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -186,7 +279,7 @@ func (c *Core) State(container string) (st proto.ServerState, reported bool) {
 	if !ok {
 		return proto.ServerState{}, false
 	}
-	return e.state, e.reported
+	return e.state, e.phase == PhaseReported
 }
 
 // Exec types one command into the container's server console.
@@ -271,15 +364,17 @@ func (c *Core) Handle(t proto.Type, fn Handler) {
 func (c *Core) Send(container string, msg proto.Message) error {
 	c.mu.Lock()
 	e, ok := c.containers[container]
+	sock := e.sock
+	connected := ok && e.connected
 	c.mu.Unlock()
-	if !ok || e.sock == nil {
+	if !ok || sock == nil || !connected {
 		return ErrNotConnected
 	}
-	return e.sock.send(msg)
+	return sock.send(msg)
 }
 
-// Connected reports whether the container's egg is on the socket. A
-// passive core answers from the daemon's snapshot.
+// Connected reports whether the container's egg is on the socket right now.
+// A passive core answers from the daemon's snapshot.
 func (c *Core) Connected(container string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -292,12 +387,15 @@ func (c *Core) Connected(container string) bool {
 		return false
 	}
 	e, ok := c.containers[container]
-	return ok && e.sock != nil && e.sock.connected()
+	return ok && e.connected
 }
 
 func (c *Core) emit(ev Event) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
 	for _, ch := range c.subs {
 		select {
 		case ch <- ev:
@@ -305,26 +403,23 @@ func (c *Core) emit(ev Event) {
 			c.log.Warn("subscriber too slow, event dropped", "event", ev.Kind.String(), "container", ev.Container.Name)
 		}
 	}
+	c.mu.Unlock()
 }
 
-func (c *Core) dispatch(container string, msg proto.Message) {
+// dispatch is one message from a live, fenced egg connection. All state
+// mutation goes through the generation-aware callbacks; user handlers run
+// outside the lock.
+func (c *Core) dispatch(container string, gen, connID int, msg proto.Message) {
 	c.mu.Lock()
 	if cr, ok := msg.(*proto.Crash); ok {
-		if e, known := c.containers[container]; known {
-			// the egg sends this on its way out, so the stop notice that
-			// follows a moment later can say what happened
-			e.crashedAt, e.crashCode = time.Now(), cr.ExitCode
-		}
+		c.onCrashLocked(container, gen, cr.ExitCode)
 	}
 	if st, ok := msg.(*proto.ServerState); ok {
-		if e, known := c.containers[container]; known {
-			e.reported = true
-			e.state = *st // the egg's word, but the container can fake it
-			e.state.Map = Clean(e.state.Map, 64)
-			e.state.Name = Clean(e.state.Name, 64)
-			c.remember(container, e.state.Name)
-			e.state.Players = max(0, min(e.state.Players, 128))
-		}
+		clean := *st // the egg's word, but the container can fake it
+		clean.Map = Clean(clean.Map, 64)
+		clean.Name = Clean(clean.Name, 64)
+		clean.Players = max(0, min(clean.Players, 128))
+		c.onStateLocked(container, gen, connID, clean)
 	}
 	hs := append([]Handler(nil), c.handlers[msg.Type()]...)
 	c.mu.Unlock()
@@ -334,6 +429,19 @@ func (c *Core) dispatch(container string, msg proto.Message) {
 	for _, h := range hs {
 		h(container, msg)
 	}
+}
+
+// onStateLocked is the locked inner half of dispatch, so cleaning and the
+// phase transition happen atomically with the surrounding crash bookkeeping.
+func (c *Core) onStateLocked(container string, gen, connID int, st proto.ServerState) {
+	e, ok := c.containers[container]
+	if !ok || e.gen != gen || e.connID != connID {
+		return
+	}
+	e.connected = true
+	e.phase = PhaseReported
+	e.state = st
+	c.remember(container, st.Name)
 }
 
 // Run follows docker until ctx ends: reconcile on every (re)connect, then
@@ -400,78 +508,133 @@ func (c *Core) reconcile(ctx context.Context) error {
 	return nil
 }
 
+// handle advances one container along the lifecycle axis. Start is
+// idempotent: a reconcile over an already-running container refreshes its
+// facts but never bumps the generation, reopens the socket or re-fires
+// server.start. Die keeps the remembered name (the same container may come
+// straight back); Destroy forgets everything and frees the socket.
 func (c *Core) handle(ev Event) {
 	switch ev.Kind {
 	case Start:
+		c.handleStart(ev.Container)
+	case Die:
+		c.handleFinish(ev, false)
+	case Destroy:
+		c.handleFinish(ev, true)
+	}
+}
+
+// handleStart registers a running container or refreshes an existing one.
+func (c *Core) handleStart(cont Container) {
+	c.mu.Lock()
+	e, known := c.containers[cont.Name]
+	if !known {
+		c.nextGen++
+		e = &entry{c: cont, gen: c.nextGen, phase: PhaseStarting}
+		c.containers[cont.Name] = e
+	} else {
+		e.c = cont // same run: pick up new ports/pid from a re-inspect
+	}
+	gen := e.gen
+	needSock := e.sock == nil && cont.Volume != "" && !c.Passive
+	synced := c.synced
+	c.mu.Unlock()
+	// opening a volume socket is a dozen filesystem calls plus a listen,
+	// and this lock answers Containers, Send and State for every module: a
+	// reconcile over twenty containers must not hold it across all of that
+	if needSock {
+		sock := c.openSocket(cont, gen)
 		c.mu.Lock()
-		e, known := c.containers[ev.Container.Name]
-		if !known {
-			e = &entry{}
-			c.containers[ev.Container.Name] = e
-		}
-		e.c = ev.Container
-		needSock := e.sock == nil && ev.Container.Volume != "" && !c.Passive
-		synced := c.synced
-		c.mu.Unlock()
-		// opening a volume socket is a dozen filesystem calls plus a
-		// listen, and this lock answers Containers, Send and State for
-		// every module: a reconcile over twenty containers used to hold it
-		// across all of that, in turn
-		if needSock {
-			sock := c.openSocket(ev.Container)
-			c.mu.Lock()
-			if e.sock == nil {
-				e.sock = sock
+		if cur, ok := c.containers[cont.Name]; ok && cur.gen == gen {
+			if cur.sock == nil {
+				cur.sock = sock
 			} else if sock != nil {
 				sock.close() // someone got there first
 			}
-			c.mu.Unlock()
-		}
-		if !known {
-			c.log.Info("container up", "container", ev.Container.Name, "ports", ev.Container.Ports)
-		}
-		if !known && synced {
-			c.Notify(NoticeServerStart, ev.Container.Name, map[string]any{"image": ev.Container.Image, "ports": ev.Container.Ports})
-		}
-		c.emit(Event{Kind: Start, Container: e.c})
-	case Die:
-		c.mu.Lock()
-		e, known := c.containers[ev.Container.Name]
-		if known {
-			delete(c.containers, ev.Container.Name)
-		}
-		var reason, server string
-		if known {
-			reason = e.stopReason(ev.ExitCode, time.Now())
-			server = e.state.Name // the entry is gone by the time we notify
-			if server == "" {
-				server = c.names[ev.Container.Name]
-			}
+		} else if sock != nil {
+			sock.close() // the container already left or restarted
 		}
 		c.mu.Unlock()
-		if !known {
-			return
+	}
+	if !known {
+		c.log.Info("container up", "container", cont.Name, "ports", cont.Ports)
+	}
+	// only a genuine post-reconcile start is a "server up"; containers the
+	// daemon found already running, and repeated reconcile Starts, are not
+	if !known && synced {
+		c.Notify(NoticeServerStart, cont.Name, map[string]any{"image": cont.Image, "ports": cont.Ports})
+	}
+	c.emit(Event{Kind: Start, Container: cont})
+}
+
+// handleFinish removes a container. destroy=true means the container was
+// deleted, so its remembered name is dropped too: it must never label a
+// later, different container. On a plain Die the name survives for a
+// same-name restart. The socket is closed exactly once and every listener
+// goroutine is fenced out by the generation.
+//
+// Docker always sends Die then Destroy for a removed container, so Destroy
+// normally lands after the live entry is already gone: it is still emitted
+// (subscribers observe the removal) and still forgets the name, and is
+// idempotent if the entry somehow remained.
+func (c *Core) handleFinish(ev Event, destroy bool) {
+	c.mu.Lock()
+	e, known := c.containers[ev.Container.Name]
+	if known {
+		delete(c.containers, ev.Container.Name)
+	}
+	var reason, server string
+	var cont Container
+	if known {
+		cont = e.c
+		reason = e.stopReason(ev.ExitCode, time.Now())
+		server = e.state.Name // the entry is gone by the time we notify
+		if server == "" {
+			server = c.names[ev.Container.Name] // what the last run called it
 		}
-		if e.sock != nil {
-			e.sock.close()
+	}
+	if destroy {
+		// every Destroy forgets the name, known entry or not
+		delete(c.names, ev.Container.Name)
+	}
+	c.mu.Unlock()
+
+	if !known {
+		if destroy {
+			// no live entry (Die already processed it): still let subscribers
+			// see the removal so they can drop any lingering per-container state
+			c.emit(Event{Kind: Destroy, Container: ev.Container})
 		}
-		c.log.Info("container gone", "container", ev.Container.Name, "reason", reason, "exit", ev.ExitCode)
+		return
+	}
+	if e.sock != nil {
+		e.sock.close()
+	}
+	c.log.Info("container gone", "container", ev.Container.Name, "reason", reason, "exit", ev.ExitCode, "destroyed", destroy)
+	if !destroy {
 		c.notify(Notice{Kind: NoticeServerStop, Container: ev.Container.Name, Server: server, Time: time.Now(),
 			Fields: map[string]any{"reason": reason, "exit_code": ev.ExitCode}})
-		c.emit(Event{Kind: Die, Container: e.c})
 	}
+	c.emit(Event{Kind: ev.Kind, Container: cont})
 }
 
 func (c *Core) closeAll() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.closed = true
+	socks := make([]*sockServer, 0, len(c.containers))
 	for _, e := range c.containers {
 		if e.sock != nil {
-			e.sock.close()
+			socks = append(socks, e.sock)
 		}
 	}
-	for id, ch := range c.subs {
-		delete(c.subs, id)
+	subs := c.subs
+	c.subs = map[int]chan Event{}
+	c.containers = map[string]*entry{}
+	c.mu.Unlock()
+	for _, s := range socks {
+		s.close()
+	}
+	for _, ch := range subs {
 		close(ch)
 	}
 }
@@ -544,7 +707,7 @@ func (e *entry) stopReason(exit int, now time.Time) string {
 		return StopCrash
 	case exit == 137:
 		return StopKilled
-	case e.reported:
+	case e.phase == PhaseReported:
 		// CS2 exits on a segfault on EVERY clean stop, so the exit code
 		// says nothing here. The egg can tell the two apart, because it
 		// knows whether it asked the server to quit, and it sends a crash

@@ -2,6 +2,15 @@
 
 The bash egg this replaces has its own history at [K4ryuu/CS2-Egg](https://github.com/K4ryuu/CS2-Egg/blob/main/CHANGELOG).
 
+## [Unreleased]
+
+### Fixed
+
+- The daemon now tracks each server along one explicit lifecycle axis (container up → egg connected → egg reported → egg disconnected → container exited/removed), so `cs2node status`, `cs2node top` and every notice derive name, map, players and the connection flag from the same instant. A freshly started container shows only its panel uuid until its own egg reports; an egg reconnect or a container restart no longer keeps the previous connection's map and player count, and a disconnected egg never reads as online.
+- A remembered server name is now scoped to its own container and forgotten when that container is removed (the new docker `destroy` event). It can no longer label a different container or survive in later notices after deletion; the same container may still reuse its last-run name for the start notice before its egg reports.
+- Notices (`server.start`, `server.stop`, `crash`) resolve their server name only against the current run — the live report first, then that container's remembered name — so the name in a notice always matches what the snapshot can explain.
+- Socket listeners and in-memory records are fenced per container generation and per connection. Docker event-stream reconnects, rapid egg reconnects and reconcile/event races can no longer produce duplicate listeners, leaked socket files, or a stale connection overwriting a newer run. Reconcile `start` for an already-running container stays idempotent and never re-fires `server.start`.
+
 ## [1.2.0] - 2026-11-19
 
 ### Added
