@@ -291,7 +291,7 @@ func TestCallbackUseCase(t *testing.T) {
 			wantEmailVerified: new(false),
 		},
 		{
-			name: "account create race resolves to the same owner",
+			name: "account create race is recovered by the account service",
 			provider: &oauth2tests.MockProvider{
 				ProviderName: "google",
 				Token:        newOAuthToken(),
@@ -309,9 +309,9 @@ func TestCallbackUseCase(t *testing.T) {
 
 				f.accountService.On("GetByProviderAndAccountID", mock.Anything, "google", "google-1").Return(nil, nil).Once()
 				f.userService.On("GetByEmail", mock.Anything, "user@example.com").Return(user, nil)
-				f.accountService.On("CreateOAuth2", mock.Anything, "user-1", "google-1", "google", "new-access-token", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.New("unique constraint"))
-				f.accountService.On("GetByProviderAndAccountID", mock.Anything, "google", "google-1").Return(account, nil).Once()
-				f.accountService.On("UpdateOAuth2Tokens", mock.Anything, "account-1", "new-access-token", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(account, nil)
+				// The service absorbs the unique-constraint race and returns the
+				// account owned by the same user.
+				f.accountService.On("CreateOAuth2", mock.Anything, "user-1", "google-1", "google", "new-access-token", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(account, nil)
 				f.tokenService.On("Generate").Return("session-token", nil)
 				f.tokenService.On("Hash", "session-token").Return("hashed")
 				f.sessionService.On("Create", mock.Anything, "user-1", "hashed", mock.Anything, mock.Anything, time.Hour).Return(session, nil)
@@ -397,7 +397,6 @@ func TestCallbackUseCase(t *testing.T) {
 				f.userService.On("GetByEmail", mock.Anything, "new@example.com").Return(nil, nil)
 				f.userService.On("Create", mock.Anything, "new", "new@example.com", true, mock.Anything, mock.Anything).Return(createdUser, nil)
 				f.accountService.On("CreateOAuth2", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.New("unique constraint"))
-				f.accountService.On("GetByProviderAndAccountID", mock.Anything, "google", "google-1").Return(nil, nil)
 				f.userService.On("Delete", mock.Anything, "new-user").Return(nil)
 			},
 			wantAnyErr: true,
@@ -624,7 +623,7 @@ func TestCallbackUseCase(t *testing.T) {
 			wantAnyErr: true,
 		},
 		{
-			name: "user creation reports email already in use",
+			name: "user creation reports email already in use with no resolvable user",
 			provider: &oauth2tests.MockProvider{
 				ProviderName: "google",
 				Token:        newOAuthToken(),
@@ -637,6 +636,31 @@ func TestCallbackUseCase(t *testing.T) {
 				f.userService.On("Create", mock.Anything, mock.Anything, "user@example.com", true, mock.Anything, mock.Anything).Return(nil, coreservices.ErrEmailInUse)
 			},
 			wantErr: constants.ErrEmailInUse,
+		},
+		{
+			name: "user creation race resolves to the concurrently created user",
+			provider: &oauth2tests.MockProvider{
+				ProviderName: "google",
+				Token:        newOAuthToken(),
+				UserInfo:     &types.UserInfo{ProviderAccountID: "google-1", Email: "user@example.com", EmailVerified: true},
+			},
+			purpose: types.OAuthFlowPurposeLogin,
+			setup: func(f *callbackFixture) {
+				racedUser := &models.User{ID: "raced-user", Email: "user@example.com", EmailVerified: true}
+				account := &models.Account{ID: "account-1", UserID: "raced-user", ProviderID: "google", AccountID: "google-1"}
+				session := &models.Session{ID: "session-new", UserID: "raced-user", ExpiresAt: time.Now().Add(time.Hour)}
+
+				f.accountService.On("GetByProviderAndAccountID", mock.Anything, "google", "google-1").Return(nil, nil)
+				f.userService.On("GetByEmail", mock.Anything, "user@example.com").Return(nil, nil).Once()
+				f.userService.On("Create", mock.Anything, mock.Anything, "user@example.com", true, mock.Anything, mock.Anything).Return(nil, coreservices.ErrEmailInUse)
+				f.userService.On("GetByEmail", mock.Anything, "user@example.com").Return(racedUser, nil).Once()
+				f.accountService.On("CreateOAuth2", mock.Anything, "raced-user", "google-1", "google", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(account, nil)
+				f.tokenService.On("Generate").Return("session-token", nil)
+				f.tokenService.On("Hash", "session-token").Return("hashed")
+				f.sessionService.On("Create", mock.Anything, "raced-user", "hashed", mock.Anything, mock.Anything, time.Hour).Return(session, nil)
+			},
+			wantUserID:       "raced-user",
+			wantSessionToken: "session-token",
 		},
 		{
 			name: "user creation failure",
@@ -758,8 +782,9 @@ func TestCallbackUseCase(t *testing.T) {
 			setup: func(f *callbackFixture) {
 				f.accountService.On("GetByProviderAndAccountID", mock.Anything, "google", "google-1").Return(nil, nil).Once()
 				f.userService.On("GetByEmail", mock.Anything, "user@example.com").Return(&models.User{ID: "user-1", Email: "user@example.com"}, nil)
-				f.accountService.On("CreateOAuth2", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.New("unique constraint"))
-				f.accountService.On("GetByProviderAndAccountID", mock.Anything, "google", "google-1").Return(&models.Account{ID: "account-1", UserID: "user-2", ProviderID: "google", AccountID: "google-1"}, nil).Once()
+				// The service re-resolved the unique-constraint winner and
+				// reports the ownership conflict without touching any tokens.
+				f.accountService.On("CreateOAuth2", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, coreservices.ErrAccountLinkedToAnotherUser)
 			},
 			wantErr: constants.ErrAccountLinkedToAnotherUser,
 		},
@@ -775,7 +800,6 @@ func TestCallbackUseCase(t *testing.T) {
 				f.accountService.On("GetByProviderAndAccountID", mock.Anything, "google", "google-1").Return(nil, nil).Once()
 				f.userService.On("GetByEmail", mock.Anything, "user@example.com").Return(&models.User{ID: "user-1", Email: "user@example.com"}, nil)
 				f.accountService.On("CreateOAuth2", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, coreservices.ErrAccountLinkedToAnotherUser)
-				f.accountService.On("GetByProviderAndAccountID", mock.Anything, "google", "google-1").Return(nil, nil).Once()
 			},
 			wantErr: constants.ErrAccountLinkedToAnotherUser,
 		},
@@ -791,7 +815,6 @@ func TestCallbackUseCase(t *testing.T) {
 				f.accountService.On("GetByProviderAndAccountID", mock.Anything, "google", "google-1").Return(nil, nil).Once()
 				f.userService.On("GetByEmail", mock.Anything, "user@example.com").Return(&models.User{ID: "user-1", Email: "user@example.com"}, nil)
 				f.accountService.On("CreateOAuth2", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, coreservices.ErrTokenExpired)
-				f.accountService.On("GetByProviderAndAccountID", mock.Anything, "google", "google-1").Return(nil, nil).Once()
 			},
 			wantErr: constants.ErrTokenExpired,
 		},
@@ -809,7 +832,6 @@ func TestCallbackUseCase(t *testing.T) {
 				f.userService.On("GetByID", mock.Anything, "user-1").Return(&models.User{ID: "user-1", Email: "user@example.com"}, nil)
 				f.accountService.On("GetByUserIDAndProvider", mock.Anything, "user-1", "google").Return(nil, nil)
 				f.accountService.On("CreateOAuth2", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, errors.New("create failed"))
-				f.accountService.On("GetByProviderAndAccountID", mock.Anything, "google", "google-1").Return(nil, nil).Once()
 			},
 			wantAnyErr: true,
 		},

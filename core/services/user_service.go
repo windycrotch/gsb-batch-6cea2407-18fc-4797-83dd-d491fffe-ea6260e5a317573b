@@ -50,6 +50,13 @@ func (s *userService) Create(ctx context.Context, name string, email string, ema
 
 	created, err := s.repo.Create(ctx, user)
 	if err != nil {
+		// A concurrent create for the same email can pass the lookup above and
+		// hit the users.email unique constraint at insert time. Surface the
+		// same domain error as the pre-insert check so callers can converge on
+		// the existing user instead of treating it as an internal failure.
+		if isUniqueConstraintError(err) {
+			return nil, ErrEmailInUse
+		}
 		return nil, err
 	}
 

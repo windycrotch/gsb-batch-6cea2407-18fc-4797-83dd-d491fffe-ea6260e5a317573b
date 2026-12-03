@@ -224,6 +224,9 @@ func TestAccountService_UpdateOAuth2Tokens(t *testing.T) {
 			getByIDErr:    lookupErr,
 			wantErr:       lookupErr,
 			expectGetByID: true,
+			// Encryption is fully resolved before the account row is loaded, so
+			// the access token is encrypted even when the lookup then fails.
+			expectEncryptAccess: true,
 		},
 		{
 			name:          "rejects expired token",
@@ -239,11 +242,12 @@ func TestAccountService_UpdateOAuth2Tokens(t *testing.T) {
 			expectGetByID: false,
 		},
 		{
-			name:          "missing account",
-			accessToken:   "new-access",
-			account:       nil,
-			wantErr:       coreservices.ErrAccountNotFound,
-			expectGetByID: true,
+			name:                "missing account",
+			accessToken:         "new-access",
+			account:             nil,
+			wantErr:             coreservices.ErrAccountNotFound,
+			expectGetByID:       true,
+			expectEncryptAccess: true,
 		},
 		{
 			name:                "returns access token encryption errors",
@@ -251,7 +255,7 @@ func TestAccountService_UpdateOAuth2Tokens(t *testing.T) {
 			account:             &models.Account{ID: "account-1", UserID: "user-1"},
 			encryptAccessErr:    accessEncryptErr,
 			wantErr:             accessEncryptErr,
-			expectGetByID:       true,
+			expectGetByID:       false,
 			expectEncryptAccess: true,
 		},
 		{
@@ -262,7 +266,7 @@ func TestAccountService_UpdateOAuth2Tokens(t *testing.T) {
 			encryptAccess:       "encrypted-new-access",
 			encryptRefreshErr:   refreshEncryptErr,
 			wantErr:             refreshEncryptErr,
-			expectGetByID:       true,
+			expectGetByID:       false,
 			expectEncryptAccess: true,
 		},
 	}

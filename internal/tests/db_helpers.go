@@ -208,3 +208,24 @@ func isDockerUnavailableError(err error) bool {
 		strings.Contains(msg, "docker socket") ||
 		strings.Contains(msg, "permission denied")
 }
+
+// EnsureOAuth2UniqueConstraints installs the unique constraints the real
+// migrations define on users.email and on the accounts provider/account-ID
+// pair. bun's model-based CREATE TABLE (used by integration fixtures) does not
+// emit these constraints, so tests that assert single-row convergence under
+// concurrent callbacks need them explicitly. The statements are portable across
+// SQLite, PostgreSQL and MySQL.
+func EnsureOAuth2UniqueConstraints(t *testing.T, db *bun.DB) {
+	t.Helper()
+
+	ctx := context.Background()
+	statements := []string{
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(email)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_provider_account_unique ON accounts(provider_id, account_id)`,
+	}
+	for _, statement := range statements {
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("failed to create oauth2 unique constraint (%q): %v", statement, err)
+		}
+	}
+}

@@ -18,6 +18,13 @@ func NewBunAccountRepository(db bun.IDB) AccountRepository {
 	return &BunAccountRepository{db: db}
 }
 
+// DB exposes the underlying bun handle. It exists for infrastructure code and
+// tests that need to run queries the repository interface does not model;
+// business code should use the repository methods instead.
+func (r *BunAccountRepository) DB() bun.IDB {
+	return r.db
+}
+
 func (r *BunAccountRepository) GetByID(ctx context.Context, id string) (*models.Account, error) {
 	acc := new(models.Account)
 	err := r.db.NewSelect().Model(acc).Where("id = ?", id).Scan(ctx)

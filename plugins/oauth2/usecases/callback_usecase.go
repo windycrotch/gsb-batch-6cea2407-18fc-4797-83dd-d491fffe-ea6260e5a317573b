@@ -261,14 +261,27 @@ func (uc *callbackUseCase) resolveUser(ctx context.Context, providerID string, u
 	}
 
 	created, err := uc.UserService.Create(ctx, fallbackName(userInfo), userInfo.Email, userInfo.EmailVerified, imagePointer(userInfo.Picture), nil)
-	if err != nil {
-		if errors.Is(err, coreservices.ErrEmailInUse) {
-			return nil, nil, false, constants.ErrEmailInUse
-		}
+	if err == nil {
+		return created, nil, true, nil
+	}
+
+	if !errors.Is(err, coreservices.ErrEmailInUse) {
 		uc.Logger.Error("failed to create oauth user", "error", err)
 		return nil, nil, false, fmt.Errorf("failed to create user: %w", err)
 	}
-	return created, nil, true, nil
+
+	// A concurrent callback for the same verified email may have created the
+	// user between the lookup above and this insert. Re-resolve that user
+	// instead of failing the second callback, so repeated/concurrent callbacks
+	// converge on the same user and account.
+	racedUser, lookupErr := uc.UserService.GetByEmail(ctx, userInfo.Email)
+	if lookupErr != nil {
+		return nil, nil, false, fmt.Errorf("failed to look up user by email: %w", lookupErr)
+	}
+	if racedUser == nil {
+		return nil, nil, false, constants.ErrEmailInUse
+	}
+	return racedUser, nil, false, nil
 }
 
 func (uc *callbackUseCase) resolveLinkUser(ctx context.Context, providerID, actorID string) (*models.User, error) {
@@ -297,6 +310,8 @@ func (uc *callbackUseCase) persistAccount(ctx context.Context, providerID string
 	scope := tokenScope(token)
 
 	if existingAccount != nil {
+		// The ownership check is the single authority for account conflicts:
+		// a token must never be written onto an account owned by another user.
 		if existingAccount.UserID != user.ID {
 			return constants.ErrAccountLinkedToAnotherUser
 		}
@@ -309,20 +324,12 @@ func (uc *callbackUseCase) persistAccount(ctx context.Context, providerID string
 		return nil
 	}
 
+	// CreateOAuth2 performs its own provider/account-ID lookup, ownership
+	// check, token merge and unique-constraint race recovery, so concurrent
+	// callbacks for the same provider/account ID converge on one account row.
 	_, err := uc.AccountService.CreateOAuth2(ctx, user.ID, userInfo.ProviderAccountID, providerID, token.AccessToken, refreshToken, expiry, nil, scope)
 	if err == nil {
 		return nil
-	}
-
-	// A unique constraint may have been hit by a concurrent callback. Re-resolve the owner.
-	racedAccount, lookupErr := uc.AccountService.GetByProviderAndAccountID(ctx, providerID, userInfo.ProviderAccountID)
-	if lookupErr == nil && racedAccount != nil {
-		if racedAccount.UserID != user.ID {
-			return constants.ErrAccountLinkedToAnotherUser
-		}
-		if _, updateErr := uc.AccountService.UpdateOAuth2Tokens(ctx, racedAccount.ID, token.AccessToken, refreshToken, expiry, nil, scope); updateErr == nil {
-			return nil
-		}
 	}
 
 	if errors.Is(err, coreservices.ErrAccountLinkedToAnotherUser) {
@@ -332,7 +339,7 @@ func (uc *callbackUseCase) persistAccount(ctx context.Context, providerID string
 		return constants.ErrTokenExpired
 	}
 
-	uc.Logger.Error("failed to create oauth account", "provider", providerID, "error", err)
+	uc.Logger.Error("failed to persist oauth account", "provider", providerID, "error", err)
 	if createdUser {
 		return fmt.Errorf("%w: %v", constants.ErrAccountConflict, err)
 	}
