@@ -49,7 +49,11 @@ func TestRunCurrent_UsesLatestSteps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cm := NewCronManager(store, tenant.NewPoolManager(cfg))
+	pools := tenant.NewPoolManager(cfg)
+	// Close the tenant databases before t.TempDir cleans up (Windows can't
+	// remove an open SQLite file).
+	t.Cleanup(func() { pools.Retain(nil) })
+	cm := NewCronManager(store, pools)
 	cm.reload(ctx)
 
 	apply("second")

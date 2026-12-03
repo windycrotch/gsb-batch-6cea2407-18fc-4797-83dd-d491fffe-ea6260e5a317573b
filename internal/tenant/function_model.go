@@ -64,6 +64,11 @@ type FunctionRoute struct {
 	// auth_required).
 	Roles     []string  `json:"roles,omitempty"`
 	URLParams StringMap `json:"url_params,omitempty"`
+	// Idempotent makes the function safe to retry: a request carrying an
+	// Idempotency-Key header runs the pipeline at most once per key; retries
+	// replay the first response. A key reused with a different request
+	// payload gets a 409.
+	Idempotent bool `json:"idempotent,omitempty"`
 	// Input declares the accepted request fields: the JSON body, or the query
 	// string for GET. Requests that don't match get a 400 before any step runs.
 	Input map[string]InputField `json:"input,omitempty"`

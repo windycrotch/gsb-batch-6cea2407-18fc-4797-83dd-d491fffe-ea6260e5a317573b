@@ -107,6 +107,9 @@ func newTestAPIServing(t *testing.T, projectJSON string, asDefault bool) *testAP
 		t.Fatal(err)
 	}
 	pools := tenant.NewPoolManager(cfg)
+	// Close the tenant databases before t.TempDir cleans up: on Windows an
+	// open SQLite file can't be removed.
+	t.Cleanup(func() { pools.Retain(nil) })
 	errLog, err := errorlog.Open(filepath.Join(p.DataDir(), "errors.db"))
 	if err != nil {
 		t.Fatal(err)

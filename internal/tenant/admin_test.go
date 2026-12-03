@@ -2,6 +2,7 @@ package tenant
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -18,10 +19,19 @@ func writeTenantFile(t *testing.T, dataDir, id string) {
 	if err := os.WriteFile(filepath.Join(dir, id+".json"), []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range []string{id + ".db", id + ".db-wal"} {
-		if err := os.WriteFile(filepath.Join(dataDir, f), []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	// A real (empty) database: a purge reads the tracked uploads from it.
+	db, err := sql.Open("sqlite", filepath.Join(dataDir, id+".db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE "init" ("x" TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, id+".db-wal"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -223,3 +223,13 @@ func envOr(key, def string) string {
 	}
 	return def
 }
+
+// firstNonEmpty returns the first argument that is not "".
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}

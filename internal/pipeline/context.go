@@ -1,6 +1,10 @@
 package pipeline
 
-import "time"
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
 
 // InitializeBuiltins injects built-in variables into the pipeline context.
 // Call this immediately after NewPipelineContext() for all contexts, including child
@@ -11,6 +15,9 @@ func InitializeBuiltins(pCtx *PipelineContext, loc *time.Location) {
 		loc = time.UTC
 	}
 	pCtx.Set("now", time.Now().In(loc))
+	// A fresh random id per execution, e.g. for the primary key of a row the
+	// pipeline inserts.
+	pCtx.Set("uuid", uuid.NewString())
 }
 
 // PipelineContext is the shared variable store during pipeline execution.

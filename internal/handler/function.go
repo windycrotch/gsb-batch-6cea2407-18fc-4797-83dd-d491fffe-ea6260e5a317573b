@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/attisvalentin/supacraft/internal/middleware"
 	"github.com/attisvalentin/supacraft/internal/pipeline"
@@ -133,14 +134,41 @@ func HandleFunction(pool *tenant.PoolManager) http.HandlerFunc {
 			pCtx.Set("env", map[string]string(cfg.APISettings.Env))
 		}
 
+		// Idempotent routes: a request with an Idempotency-Key header runs the
+		// pipeline at most once per key. The first request claims the key and
+		// its response is stored; retries replay that response, and a key
+		// reused with a different payload is rejected with a 409.
+		var idemKey string
+		var capture *responseCapture
+		if matchedFunc.Route.Idempotent {
+			if key := strings.TrimSpace(r.Header.Get(IdempotencyHeader)); key != "" {
+				hash := idempotencyFingerprint(r, matchedFunc, pathParams, pCtx)
+				claimed, err := beginIdempotency(r.Context(), w, dbPool, matchedFuncID, key, hash)
+				if err != nil {
+					writeErrorJSON(w, r, http.StatusInternalServerError, fmt.Sprintf("idempotency check failed: %v", err))
+					return
+				}
+				if !claimed {
+					return // replayed the stored response, or a conflict was written
+				}
+				idemKey = key
+				capture = newResponseCapture()
+				defer func() { finishIdempotency(dbPool, matchedFuncID, idemKey, capture, w) }()
+			}
+		}
+
 		// Build step deps
+		responseWriter := w
+		if capture != nil {
+			responseWriter = capture
+		}
 		deps := &pipeline.StepDeps{
 			DBPool:            dbPool,
 			Schema:            &cfg.Schema,
 			Config:            cfg,
 			Claims:            claims,
 			BypassSchemaFlags: matchedFunc.BypassSchemaFlags,
-			ResponseWriter:    w,
+			ResponseWriter:    responseWriter,
 			MaxDepth:          pipeline.MaxCallDepth,
 			CurrentDepth:      0,
 			Functions:         cfg.Functions,
@@ -164,16 +192,16 @@ func HandleFunction(pool *tenant.PoolManager) http.HandlerFunc {
 				out[k] = v
 			}
 			out["error"] = fail.Message
-			writeJSON(w, fail.Status, out)
+			writeJSON(responseWriter, fail.Status, out)
 			return
 		}
 		if err != nil {
-			writeErrorJSON(w, r, http.StatusInternalServerError, fmt.Sprintf("pipeline execution failed: %v", err))
+			writeErrorJSON(responseWriter, r, http.StatusInternalServerError, fmt.Sprintf("pipeline execution failed: %v", err))
 			return
 		}
 
 		// No response step was executed
-		w.WriteHeader(http.StatusNoContent)
+		responseWriter.WriteHeader(http.StatusNoContent)
 	}
 }
 

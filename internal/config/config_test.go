@@ -38,8 +38,10 @@ func TestLoad_UsesExplicitDataDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
-	if cfg.DataDir != "/var/lib/supacraft" {
-		t.Fatalf("expected explicit data dir, got %q", cfg.DataDir)
+	// Load makes the dir absolute; on Windows that prefixes the drive letter.
+	want, _ := filepath.Abs("/var/lib/supacraft")
+	if cfg.DataDir != want {
+		t.Fatalf("expected explicit data dir %q, got %q", want, cfg.DataDir)
 	}
 }
 
@@ -55,10 +57,11 @@ func TestLoad_ErrorLogAndStorageAnchoredToDataDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
-	if want := "/var/lib/supacraft/errors.db"; cfg.ErrorLogDB != want {
+	dataDir, _ := filepath.Abs("/var/lib/supacraft")
+	if want := filepath.Join(dataDir, "errors.db"); cfg.ErrorLogDB != want {
 		t.Fatalf("expected error log db %q, got %q", want, cfg.ErrorLogDB)
 	}
-	if want := "/var/lib/supacraft/storage"; cfg.StoragePath != want {
+	if want := filepath.Join(dataDir, "storage"); cfg.StoragePath != want {
 		t.Fatalf("expected storage path %q, got %q", want, cfg.StoragePath)
 	}
 }
@@ -74,10 +77,13 @@ func TestLoad_ExplicitErrorLogAndStorageWin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
-	if cfg.ErrorLogDB != "/var/log/supacraft/errors.db" {
-		t.Fatalf("expected explicit error log db, got %q", cfg.ErrorLogDB)
+	// Explicit values are respected (and made absolute).
+	wantLog, _ := filepath.Abs("/var/log/supacraft/errors.db")
+	if cfg.ErrorLogDB != wantLog {
+		t.Fatalf("expected explicit error log db %q, got %q", wantLog, cfg.ErrorLogDB)
 	}
-	if cfg.StoragePath != "/srv/uploads" {
-		t.Fatalf("expected explicit storage path, got %q", cfg.StoragePath)
+	wantStorage, _ := filepath.Abs("/srv/uploads")
+	if cfg.StoragePath != wantStorage {
+		t.Fatalf("expected explicit storage path %q, got %q", wantStorage, cfg.StoragePath)
 	}
 }

@@ -50,13 +50,13 @@ const shopProject = `{
       "steps": [{"type": "response", "data": {"top": true}}]
     },
     "order": {
-      "route": {"path": "/fn/orders", "method": "POST",
+      "route": {"path": "/fn/orders", "method": "POST", "idempotent": true,
         "input": {
           "product_id": {"type": "string", "format": "uuid", "required": true},
           "qty": {"type": "integer", "min": 1, "required": true}}},
       "steps": [
         {"type": "transaction", "steps": [
-          {"type": "db.insert", "table": "orders", "data": {"id": "{{request.product_id}}-{{request.qty}}", "product_id": "{{request.product_id}}", "qty": "{{request.qty}}"}},
+          {"type": "db.insert", "table": "orders", "data": {"id": "{{uuid}}", "product_id": "{{request.product_id}}", "qty": "{{request.qty}}"}, "assign": "order"},
           {"type": "db.select", "table": "products", "where": {"id": "{{request.product_id}}"}, "single": true, "assign": "product"},
           {"type": "if", "condition": "{{product.stock}} < {{request.qty}}", "then": [
             {"type": "fail", "status_code": 409, "message": "out of stock", "data": {"available": "{{product.stock}}"}}
@@ -64,7 +64,7 @@ const shopProject = `{
           {"type": "transform.math", "expression": "{{product.stock}} - {{request.qty}}", "assign": "left"},
           {"type": "db.update", "table": "products", "where": {"id": "{{request.product_id}}"}, "data": {"stock": "{{left}}"}}
         ]},
-        {"type": "response", "status_code": 201, "data": {"left": "{{left}}"}}
+        {"type": "response", "status_code": 201, "data": {"order": "{{order}}", "left": "{{left}}"}}
       ]
     },
     "stats": {

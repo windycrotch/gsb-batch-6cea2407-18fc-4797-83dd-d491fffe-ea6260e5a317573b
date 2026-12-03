@@ -61,7 +61,11 @@ func newCentralAPI(t *testing.T, secret string, central bool) (*httptest.Server,
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { errLog.Close() })
-	srv := httptest.NewServer(NewRouter(tenant.NewCachedStore(store), tenant.NewPoolManager(cfg), errLog, cfg, nil))
+	pools := tenant.NewPoolManager(cfg)
+	// Close the tenant databases before t.TempDir cleans up (Windows can't
+	// remove an open SQLite file).
+	t.Cleanup(func() { pools.Retain(nil) })
+	srv := httptest.NewServer(NewRouter(tenant.NewCachedStore(store), pools, errLog, cfg, nil))
 	t.Cleanup(srv.Close)
 	return srv, data
 }

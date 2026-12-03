@@ -284,6 +284,21 @@ Give users a role and limit endpoints to some roles (needs `auth_enabled: true`)
 - `PRIVATE` functions are not served over HTTP; they run through `function.call`, as background jobs (`job.enqueue`, `supacraft jobs enqueue`, MCP `enqueue_job`) or from cron steps
 - `roles`: optional; only users with one of these roles may call the function (implies `auth_required`, see Roles)
 - `url_params`: optional, GET only. Key = param name, value = default (empty = required). Omit for unrestricted params.
+- `idempotent`: optional; retries with the same `Idempotency-Key` header replay the first response instead of running the steps again (see Idempotency)
+
+### Idempotency
+
+With `"idempotent": true` on the route, a client may send an `Idempotency-Key` header to make the call safe to retry — a double-clicked checkout or a retried webhook can't apply its side effects twice:
+
+```json
+{ "route": { "path": "/fn/orders", "method": "POST", "idempotent": true } }
+```
+
+- The first request with a key runs the steps; its response (status and body, including `fail` responses like a 409 "out of stock") is stored under the key in the tenant database (`_supacraft_idempotency`)
+- A retry with the same key and the same payload gets the stored response — the steps do not run again
+- The same key with a **different** payload gets `409 {"error": "idempotency key already used with a different request"}` — two different orders are never merged into one
+- Concurrent retries with the same key wait for the first request and then replay its response, so the side effects happen exactly once
+- Requests without the header run normally; a 5xx response is not stored, so the next retry runs the steps again
 
 ### Path parameters
 
@@ -642,6 +657,7 @@ The response is stored under `assign`: a JSON object response as itself plus `__
 | Key | Available in functions | Available in cronjobs |
 |-----|----------------------|----------------------|
 | `now` | Yes (in tenant timezone) | Yes (in tenant timezone) |
+| `uuid` | Yes (a fresh random id per execution, e.g. for a row's primary key) | Yes |
 | `auth.user_id` | Yes (auth_required: true) | No |
 | `auth.email` | Yes (auth_required: true) | No |
 | `auth.role` | Yes (auth_required: true; "" when roles are off) | No |
