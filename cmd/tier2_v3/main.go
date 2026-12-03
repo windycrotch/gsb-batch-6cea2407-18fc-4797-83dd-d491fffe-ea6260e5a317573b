@@ -204,6 +204,14 @@ func main() {
 						zap.String("api_url", result.APIURL),
 						zap.Duration("elapsed", elapsed),
 					)
+				} else if result.Cancelled {
+					// Cancelled before the scan finished: not a scan failure,
+					// so do not mark failed or escalate.
+					logger.Debug("tier2: scan cancelled",
+						zap.String("domain", msg.Domain),
+						zap.String("error", result.Error),
+						zap.Duration("elapsed", elapsed),
+					)
 				} else {
 					logger.Warn("tier2: ❌ failed",
 						zap.String("domain", msg.Domain),

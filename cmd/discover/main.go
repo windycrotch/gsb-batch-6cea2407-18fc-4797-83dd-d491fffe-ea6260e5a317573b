@@ -455,6 +455,17 @@ func main() {
 							zap.Duration("elapsed", elapsed),
 						)
 					}
+				} else if result.Cancelled {
+					// The caller's context was cancelled before the scan could
+					// finish (often while waiting for a tab). This is not a
+					// scan failure: do not mark the domain failed, and do not
+					// fan out to the next tier. The domain stays pending for
+					// the next run.
+					log.Debug("scan cancelled",
+						zap.String("company", co.Name),
+						zap.String("error", result.Error),
+						zap.Duration("elapsed", elapsed),
+					)
 				} else {
 					fb.RecordMiss(co.Domain)
 					_ = saveFailed(ctx, pool, co, result.Error)

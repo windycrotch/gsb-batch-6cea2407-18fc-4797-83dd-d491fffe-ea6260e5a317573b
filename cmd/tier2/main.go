@@ -128,6 +128,13 @@ func main() {
 }
 
 func handleResult(ctx context.Context, msg urlMessage, result tier2_v3.CDPResult, dbClient *db.Client, producer *queue.Producer, log *zap.Logger) error {
+	// A cancelled scan is not a scan failure: leave the domain untouched so it
+	// is picked up again, and do not escalate to Tier 3.
+	if result.Cancelled {
+		log.Debug("tier2 scan cancelled", zap.String("domain", msg.Domain), zap.String("error", result.Error))
+		return nil
+	}
+
 	if result.Success {
 		if err := dbClient.MarkDiscovered(ctx, msg.CompanyID, msg.Domain, db.TierTwo, result.APIURL, result.HTTPMethod, result.Body, result.Confidence); err != nil {
 			return fmt.Errorf("mark discovered: %w", err)
