@@ -20,9 +20,42 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"golang.org/x/oauth2"
 )
+
+// Sentinel errors returned when an API call fails because the user's access token had to be
+// renewed and the renewal did not succeed. They can be checked with errors.Is() so that the
+// callers can distinguish an expired/invalid user token from an ordinary API error:
+//
+//	userClient := client.WithUserToken(token)
+//	_, err := userClient.GetUsers()
+//	switch {
+//	case errors.Is(err, casdoorsdk.ErrRefreshTokenInvalid):
+//		// the user must sign in again
+//	case errors.Is(err, casdoorsdk.ErrTokenRefreshFailed):
+//		// a transient failure, the same call can be retried later
+//	}
+var (
+	// ErrTokenRefreshFailed is returned when the access token was expired and the attempt to
+	// renew it failed for a transient reason (network error, the token endpoint returned an
+	// unexpected response, ...). The client keeps its previous token state, so a later request
+	// may try to renew the token again.
+	ErrTokenRefreshFailed = errors.New("failed to refresh the OAuth access token")
+
+	// ErrRefreshTokenInvalid is returned when the refresh token itself is expired or revoked.
+	// The client then stays unavailable: every subsequent request fails fast with this error
+	// without consuming the refresh token again, until a new token is provided via
+	// WithUserToken().
+	ErrRefreshTokenInvalid = errors.New("the OAuth refresh token is invalid or expired")
+)
+
+// tokenRefreshSkew is the safety margin applied to the access token expiry time: a token that
+// expires within this window is treated as already expired, so that a request never leaves the
+// client with a token that dies in flight.
+const tokenRefreshSkew = 10 * time.Second
 
 // AuthConfig is the core configuration.
 // The first step to use this SDK is to use the InitConfig function to initialize the global authConfig.
@@ -45,7 +78,30 @@ type Client struct {
 	// Use WithAccessToken() to get such a client.
 	AccessToken string
 
+	// tokens is present only on clients created with WithUserToken(). It holds the user's
+	// access/refresh tokens and coordinates their automatic renewal. It is shared by all the
+	// copies of the client made with WithContext(), so that every goroutine using the same
+	// user client renews the token at most once and shares the result. WithAccessToken()
+	// deliberately detaches it to preserve the static access-token behavior.
+	tokens *tokenManager
+
 	ctx context.Context
+}
+
+// tokenManager keeps the user's OAuth tokens and makes sure that, when the access token has to
+// be renewed, the renewal happens exactly once: concurrent callers wait for the same in-flight
+// renewal and reuse its result instead of each consuming the refresh token on their own.
+type tokenManager struct {
+	client *Client
+
+	mu         sync.Mutex
+	cond       *sync.Cond
+	current    *oauth2.Token
+	refreshing bool
+	// unavailable is set once the refresh token turns out to be expired or revoked. From that
+	// point on getToken() fails fast instead of trying to renew the token again.
+	unavailable bool
+	refreshErr  error
 }
 
 // HttpClient interface has the method required to use a type as custom http client.
@@ -102,11 +158,52 @@ func NewClientWithConf(config *AuthConfig) *Client {
 //	token, err := client.GetOAuthToken(code, state)
 //	user, err := client.WithAccessToken(token.AccessToken).GetUserByAccessToken()
 //
+// The access token is used as-is: it is not renewed when it expires. To get a client that
+// renews the access token automatically, use WithUserToken() with the whole OAuth token.
+//
 // Note that the APIs are still subject to Casdoor's permission check, so a non-admin user
 // can only access their own data.
 func (c *Client) WithAccessToken(accessToken string) *Client {
 	newClient := c.clone()
+	// An explicitly provided access token keeps its historical, static behavior: it is never
+	// auto-renewed, even when the source client managed a full user token.
+	newClient.tokens = nil
 	newClient.AccessToken = accessToken
+	return newClient
+}
+
+// WithUserToken returns a copy of the client that calls all the Casdoor APIs as the user who
+// owns the given OAuth token, and renews the user's access token automatically:
+//
+//	token, err := client.GetOAuthToken(code, state)
+//	userClient := client.WithUserToken(token)
+//	users, err := userClient.GetUsers()
+//
+// When the access token is (about to be) expired, or the server rejects a request because it
+// is expired, the client exchanges the user's refresh token for a new token and retries the
+// request with it, instead of returning the expiration error to the caller. The renewal is
+// coordinated across all the copies of the returned client (including the ones obtained with
+// WithContext()): when several goroutines need a new token at the same time, the refresh
+// happens exactly once and every goroutine reuses the same new token, so the refresh token is
+// consumed only once.
+//
+// If the refresh token itself is expired or revoked, the client becomes unavailable and all
+// subsequent calls fail fast with ErrRefreshTokenInvalid until a new token is provided.
+//
+// The AccessToken field of the returned client only keeps the token that was passed in: renewed
+// tokens live inside the client and are used automatically. Call GetUserToken() to read the
+// current token (including any rotated refresh token) after a renewal.
+func (c *Client) WithUserToken(token *oauth2.Token) *Client {
+	if token == nil {
+		token = &oauth2.Token{}
+	}
+
+	// own the token so later mutations by the caller cannot race with the manager
+	tokenCopy := *token
+
+	newClient := c.clone()
+	newClient.tokens = newTokenManager(c, &tokenCopy)
+	newClient.AccessToken = tokenCopy.AccessToken
 	return newClient
 }
 
@@ -117,11 +214,34 @@ func (c *Client) WithAccessToken(accessToken string) *Client {
 //	defer cancel()
 //	users, err := client.WithContext(ctx).GetUsers()
 //
-// Like WithAccessToken(), the original client is not affected.
+// Like WithAccessToken(), the original client is not affected. On a client created with
+// WithUserToken(), the context also bounds the token renewal request: cancelling it while a
+// renewal is in progress fails only this call, while the renewal and the token state used by
+// the other goroutines are left untouched.
 func (c *Client) WithContext(ctx context.Context) *Client {
 	newClient := c.clone()
 	newClient.ctx = ctx
 	return newClient
+}
+
+// GetUserToken returns a copy of the OAuth token currently held by a client created with
+// WithUserToken(), including the token obtained after an automatic renewal (and any rotated
+// refresh token). It returns nil on a client created with NewClient() or WithAccessToken(),
+// which do not manage a refresh token. It does not trigger a renewal.
+func (c *Client) GetUserToken() *oauth2.Token {
+	if c.tokens == nil {
+		return nil
+	}
+
+	c.tokens.mu.Lock()
+	defer c.tokens.mu.Unlock()
+
+	if c.tokens.current == nil {
+		return nil
+	}
+
+	tokenCopy := *c.tokens.current
+	return &tokenCopy
 }
 
 func (c *Client) clone() *Client {
@@ -134,7 +254,10 @@ func (c *Client) clone() *Client {
 		AuthConfig:    c.AuthConfig,
 		CustomHeaders: customHeaders,
 		AccessToken:   c.AccessToken,
-		ctx:           c.ctx,
+		// The token manager is intentionally shared, so every copy of a WithUserToken() client
+		// takes part in the same single-flight renewal and sees the same renewed tokens.
+		tokens: c.tokens,
+		ctx:    c.ctx,
 	}
 }
 
@@ -245,4 +368,190 @@ func (c *Client) GetOAuthTokenByPassword(username string, password string, opts 
 // See: https://casdoor.org/docs/user/impersonation
 func (c *Client) ImpersonateUser(username string, masterPassword string, opts ...OAuthOption) (*oauth2.Token, error) {
 	return c.GetOAuthTokenByPassword(username, masterPassword, opts...)
+}
+
+func newTokenManager(c *Client, token *oauth2.Token) *tokenManager {
+	m := &tokenManager{
+		client:  c,
+		current: token,
+	}
+	m.cond = sync.NewCond(&m.mu)
+	return m
+}
+
+// isExpired reports whether the access token can no longer be used for a new request. A token
+// without an expiry time is considered valid until the server says otherwise.
+func isTokenExpired(token *oauth2.Token) bool {
+	if token == nil || token.AccessToken == "" {
+		return true
+	}
+
+	if token.Expiry.IsZero() {
+		return false
+	}
+
+	return !token.Expiry.Add(-tokenRefreshSkew).After(time.Now())
+}
+
+// getToken returns an access token that can authenticate a request, renewing it first when it
+// is (about to be) expired. When a renewal is already in flight, the call waits for it and
+// reuses its result instead of consuming the refresh token a second time.
+//
+// The given context only bounds the wait of this caller: cancelling it fails this call without
+// interrupting the renewal or changing the token state shared with the other goroutines.
+func (m *tokenManager) getToken(ctx context.Context) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.unavailable {
+		return "", m.refreshErr
+	}
+
+	if !m.refreshing && !isTokenExpired(m.current) {
+		return m.current.AccessToken, nil
+	}
+
+	if m.refreshing {
+		return m.waitForRefresh(ctx)
+	}
+
+	return m.startRefresh(ctx)
+}
+
+// refreshAfterRejectedRequest renews the token after the server rejected the request that used
+// staleToken. If another goroutine has already renewed the token in the meantime, the fresh
+// token is returned without another renewal, so the refresh token is never consumed twice.
+func (m *tokenManager) refreshAfterRejectedRequest(ctx context.Context, staleToken string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.unavailable {
+		return "", m.refreshErr
+	}
+
+	if m.refreshing {
+		return m.waitForRefresh(ctx)
+	}
+
+	if m.current.AccessToken != staleToken {
+		// another goroutine already swapped in a new token: reuse it.
+		if isTokenExpired(m.current) {
+			return m.startRefresh(ctx)
+		}
+		return m.current.AccessToken, nil
+	}
+
+	return m.startRefresh(ctx)
+}
+
+// waitForRefresh waits for the in-flight renewal to finish. It must be called with m.mu held.
+func (m *tokenManager) waitForRefresh(ctx context.Context) (string, error) {
+	// A watcher that wakes up the cond waiters once the caller's context is done. It only
+	// broadcasts: the renewal itself keeps running with its own context, so cancelling one
+	// request never corrupts the token state used by the other requests.
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-ctx.Done():
+			m.cond.Broadcast()
+		case <-stop:
+		}
+	}()
+
+	for m.refreshing {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		m.cond.Wait()
+	}
+
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	if m.unavailable || m.refreshErr != nil {
+		return "", m.refreshErr
+	}
+
+	return m.current.AccessToken, nil
+}
+
+// startRefresh runs the renewal and broadcasts the outcome to the waiting goroutines. It must
+// be called with m.mu held and only when no renewal is in flight.
+func (m *tokenManager) startRefresh(ctx context.Context) (string, error) {
+	m.refreshing = true
+	m.refreshErr = nil
+	refreshToken := m.current.RefreshToken
+
+	go m.doRefresh(refreshToken)
+
+	return m.waitForRefresh(ctx)
+}
+
+// doRefresh performs the actual refresh-token exchange outside of the mutex.
+func (m *tokenManager) doRefresh(refreshToken string) {
+	newToken, err := m.client.exchangeRefreshToken(refreshToken)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.refreshing = false
+	if err != nil {
+		m.refreshErr = err
+		if errors.Is(err, ErrRefreshTokenInvalid) {
+			// the refresh token can no longer be used: fail every later request fast instead
+			// of retrying forever.
+			m.unavailable = true
+		}
+	} else {
+		if newToken.RefreshToken == "" {
+			// some providers keep issuing the same refresh token only on the first response.
+			newToken.RefreshToken = refreshToken
+		}
+		m.current = newToken
+		m.refreshErr = nil
+	}
+	m.cond.Broadcast()
+}
+
+// exchangeRefreshToken calls the Casdoor token endpoint with the user's refresh token. It runs
+// without the caller's request context: a single request being cancelled must not abort a
+// renewal that other goroutines are also waiting for.
+func (c *Client) exchangeRefreshToken(refreshToken string) (*oauth2.Token, error) {
+	config := c.getOAuthConfig("refresh_token")
+	token, err := config.TokenSource(context.Background(), &oauth2.Token{RefreshToken: refreshToken}).Token()
+	if err != nil {
+		if isInvalidRefreshTokenError(err) {
+			return nil, fmt.Errorf("%w: %v", ErrRefreshTokenInvalid, err)
+		}
+		return nil, fmt.Errorf("%w: %v", ErrTokenRefreshFailed, err)
+	}
+
+	if strings.HasPrefix(token.AccessToken, "error:") {
+		// Casdoor signals a rejected refresh token with an "error: ..." payload.
+		return nil, fmt.Errorf("%w: %s", ErrRefreshTokenInvalid,
+			strings.TrimPrefix(token.AccessToken, "error: "))
+	}
+
+	return token, nil
+}
+
+// isInvalidRefreshTokenError tells a dead refresh token (the user must sign in again) apart
+// from a transient failure of the token endpoint (the renewal may be retried later).
+func isInvalidRefreshTokenError(err error) bool {
+	var retrieveErr *oauth2.RetrieveError
+	if errors.As(err, &retrieveErr) {
+		switch retrieveErr.Response.StatusCode {
+		case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+			return true
+		}
+	}
+
+	body := strings.ToLower(err.Error())
+	return strings.Contains(body, "invalid_grant") ||
+		strings.Contains(body, "invalid refresh token") ||
+		strings.Contains(body, "refresh token is expired") ||
+		strings.Contains(body, "refresh token has expired") ||
+		strings.Contains(body, "refresh token is not set")
 }

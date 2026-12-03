@@ -120,13 +120,147 @@ func GetCurrentTime() string {
 // setAuthHeader sets the "Authorization" header of the request. The user's access token is
 // used when the client has one, so that the API is called as the user instead of as the
 // application. Otherwise the application's client ID and client secret are used.
-func (c *Client) setAuthHeader(req *http.Request) {
+//
+// On a client created with WithUserToken(), the (possibly renewed) access token is fetched
+// from the token manager, which may transparently renew an expired one. The returned token is
+// the one actually put on the request, so the caller can renew it after an expiration error
+// only when it has not been replaced by another goroutine in the meantime.
+func (c *Client) setAuthHeader(req *http.Request) (string, error) {
+	if c.tokens != nil {
+		accessToken, err := c.tokens.getToken(c.getContext())
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Authorization", "Bearer "+accessToken)
+		return accessToken, nil
+	}
+
 	if c.AccessToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.AccessToken)
-		return
+		return c.AccessToken, nil
 	}
 
 	req.SetBasicAuth(c.ClientId, c.ClientSecret)
+	return "", nil
+}
+
+// isExpiredTokenResponse reports whether the server rejected the request because the bearer
+// token is missing, expired or otherwise no longer valid: such a response is the signal to
+// renew the access token and retry once.
+func isExpiredTokenResponse(statusCode int, body []byte) bool {
+	if statusCode == http.StatusUnauthorized {
+		return true
+	}
+
+	if statusCode != http.StatusForbidden {
+		return false
+	}
+
+	var response Response
+	if err := json.Unmarshal(body, &response); err != nil {
+		return false
+	}
+
+	msg := strings.ToLower(response.Msg)
+	return strings.Contains(msg, "token") &&
+		(strings.Contains(msg, "expire") || strings.Contains(msg, "expired") ||
+			strings.Contains(msg, "invalid") || strings.Contains(msg, "unauthorized"))
+}
+
+// doRequestWithUserToken sends an authenticated API request on a WithUserToken() client and,
+// if the server rejects it because the access token expired, renews the token once and retries
+// the very same request with the new token. Renewal is coordinated by the token manager, so
+// concurrent requests share a single renewal and its result.
+//
+// buildRequest must create a fresh *http.Request (including a replayable body) each time it is
+// called. Clients without a token manager call buildRequest once and never retry.
+func (c *Client) doRequestWithUserToken(buildRequest func() (*http.Request, error)) ([]byte, error) {
+	if c.tokens == nil {
+		req, err := buildRequest()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := c.setAuthHeader(req); err != nil {
+			return nil, err
+		}
+		respBytes, statusCode, err := c.sendRequestRaw(req)
+		if err != nil {
+			return nil, err
+		}
+		return c.checkResponseStatus(statusCode, respBytes)
+	}
+
+	req, err := buildRequest()
+	if err != nil {
+		return nil, err
+	}
+	accessToken, err := c.setAuthHeader(req)
+	if err != nil {
+		return nil, err
+	}
+
+	respBytes, statusCode, err := c.sendRequestRaw(req)
+	if err != nil {
+		return nil, err
+	}
+
+	if !isExpiredTokenResponse(statusCode, respBytes) {
+		return c.checkResponseStatus(statusCode, respBytes)
+	}
+
+	// the access token died between the expiry check and the call: renew it (single-flight
+	// with the other goroutines) and replay the request once with the fresh token.
+	if _, err := c.tokens.refreshAfterRejectedRequest(c.getContext(), accessToken); err != nil {
+		return nil, err
+	}
+
+	retryReq, err := buildRequest()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := c.setAuthHeader(retryReq); err != nil {
+		return nil, err
+	}
+
+	retryBytes, retryStatus, err := c.sendRequestRaw(retryReq)
+	if err != nil {
+		return nil, err
+	}
+	return c.checkResponseStatus(retryStatus, retryBytes)
+}
+
+// sendRequestRaw performs the HTTP call and returns the body together with the status code, so
+// that the caller can inspect an expired-token response before the status-code policy applies.
+func (c *Client) sendRequestRaw(req *http.Request) ([]byte, int, error) {
+	for key, value := range c.CustomHeaders {
+		req.Header.Set(key, value)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func(Body io.ReadCloser) {
+		_ = Body.Close()
+	}(resp.Body)
+
+	respBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+
+	return respBytes, resp.StatusCode, nil
+}
+
+// checkResponseStatus applies the SDK's historical status-code policy: only 200 and 403 are
+// accepted as a response whose body the caller can parse.
+func (c *Client) checkResponseStatus(statusCode int, respBytes []byte) ([]byte, error) {
+	if statusCode != http.StatusOK && statusCode != http.StatusForbidden {
+		return nil, fmt.Errorf("status code: %d, status: %s, body: %s",
+			statusCode, http.StatusText(statusCode), string(respBytes))
+	}
+
+	return respBytes, nil
 }
 
 // DoGetResponse is a general function to get response from param url through HTTP Get method.
@@ -233,77 +367,35 @@ func (c *Client) DoPostBytesRaw(url string, contentType string, body io.Reader) 
 		contentType = "text/plain;charset=UTF-8"
 	}
 
-	var resp *http.Response
-
-	req, err := http.NewRequestWithContext(c.getContext(), "POST", url, body)
-	if err != nil {
-		return nil, err
-	}
-
-	c.setAuthHeader(req)
-	req.Header.Set("Content-Type", contentType)
-
-	// Add custom headers
-	for key, value := range c.CustomHeaders {
-		req.Header.Set(key, value)
-	}
-
-	resp, err = client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func(Body io.ReadCloser) {
-		err := Body.Close()
+	// Buffer the body once so that the request can be replayed after a token renewal. The
+	// standard library would do the same buffering when ContentLength is unknown; doing it
+	// here also covers bytes.Reader-like bodies that are consumed by the first attempt.
+	var bodyBytes []byte
+	if body != nil {
+		var err error
+		bodyBytes, err = io.ReadAll(body)
 		if err != nil {
-			return
+			return nil, err
 		}
-	}(resp.Body)
-
-	respBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
 	}
 
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusForbidden {
-		return nil, fmt.Errorf("status code: %d, status: %s, body: %s", resp.StatusCode, resp.Status, string(respBytes))
-	}
-
-	return respBytes, nil
+	return c.doRequestWithUserToken(func() (*http.Request, error) {
+		var reqBody io.Reader
+		if bodyBytes != nil {
+			reqBody = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequestWithContext(c.getContext(), "POST", url, reqBody)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", contentType)
+		return req, nil
+	})
 }
 
 // doGetBytesRawWithoutCheck is a general function to get response from param url through HTTP Get method without checking response status
 func (c *Client) doGetBytesRawWithoutCheck(url string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(c.getContext(), "GET", url, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	c.setAuthHeader(req)
-
-	// Add custom headers
-	for key, value := range c.CustomHeaders {
-		req.Header.Set(key, value)
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func(Body io.ReadCloser) {
-		err := Body.Close()
-		if err != nil {
-			return
-		}
-	}(resp.Body)
-
-	respBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusForbidden {
-		return nil, fmt.Errorf("status code: %d, status: %s, body: %s", resp.StatusCode, resp.Status, string(respBytes))
-	}
-
-	return respBytes, nil
+	return c.doRequestWithUserToken(func() (*http.Request, error) {
+		return http.NewRequestWithContext(c.getContext(), "GET", url, nil)
+	})
 }

@@ -325,6 +325,60 @@ user, err := client.WithAccessToken(accessToken).GetAccount()
 error, the user simply isn't allowed to call it — use the application's client (without
 `WithAccessToken()`) for admin operations.
 
+#### Automatic Token Renewal
+
+`WithAccessToken()` uses the access token as-is: once it expires, the API returns the
+expiration error to your code. If you also keep the user's refresh token (the whole
+`*oauth2.Token` returned by `GetOAuthToken()`, `GetOAuthTokenByPassword()`, ...), use
+`WithUserToken()` instead. The returned client renews the access token automatically: when
+the token is (about to be) expired, or the server rejects a request because it expired, the
+client exchanges the refresh token for a new one and retries the request, so the expiration
+never reaches the caller:
+
+```go
+token, err := casdoorsdk.GetOAuthToken(code, state)
+if err != nil {
+    panic(err)
+}
+
+// This client renews the access token transparently with token.RefreshToken
+userClient := casdoorsdk.WithUserToken(token)
+users, err := userClient.GetUsers()
+
+// Read the current token (including any rotated refresh token) after a renewal
+currentToken := userClient.GetUserToken()
+```
+
+The renewal is safe for concurrent use: when several goroutines share one `userClient`
+(including copies made with `WithContext()`) and the token expires, the refresh happens
+exactly once and every goroutine reuses the same new token, so the refresh token is consumed
+only once.
+
+Two sentinel errors let you tell the failure cases apart with `errors.Is()`:
+
+- `casdoorsdk.ErrTokenRefreshFailed`: a transient failure of the token endpoint. The client
+  keeps its previous token and a later request retries the renewal.
+- `casdoorsdk.ErrRefreshTokenInvalid`: the refresh token itself is expired or revoked. The
+  client then stays unavailable and every subsequent call fails fast with this error, until
+  you build a new client from a fresh token via `WithUserToken()`.
+
+```go
+if _, err := userClient.GetUsers(); err != nil {
+    switch {
+    case errors.Is(err, casdoorsdk.ErrRefreshTokenInvalid):
+        // ask the user to sign in again
+    case errors.Is(err, casdoorsdk.ErrTokenRefreshFailed):
+        // the token endpoint had a hiccup, the same call can be retried later
+    default:
+        // an ordinary API error
+    }
+}
+```
+
+A context set with `WithContext()` also bounds the wait for a renewal: cancelling it fails
+only that call with `context.Canceled`/`context.DeadlineExceeded`, while the renewal and the
+token state used by the other goroutines continue unaffected.
+
 ### Timeouts and Cancellation
 
 Use `WithContext()` to send the API requests with a `context.Context`, e.g., to cancel them

@@ -40,6 +40,13 @@ func WithAccessToken(accessToken string) *Client {
 	return globalClient.WithAccessToken(accessToken)
 }
 
+// WithUserToken returns a client that calls the Casdoor APIs as the user who owns the given
+// OAuth token and renews the user's access token automatically when it expires.
+// See Client.WithUserToken() for the details of the automatic renewal.
+func WithUserToken(token *oauth2.Token) *Client {
+	return globalClient.WithUserToken(token)
+}
+
 func WithContext(ctx context.Context) *Client {
 	return globalClient.WithContext(ctx)
 }
