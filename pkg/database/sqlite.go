@@ -6,6 +6,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/leandronunes07/cnpj-rfb/pkg/config"
 	"github.com/leandronunes07/cnpj-rfb/pkg/schema"
@@ -22,7 +23,7 @@ func NewSQLiteDriver(cfg *config.Config) *SQLiteDriver {
 }
 
 func (s *SQLiteDriver) Connect() error {
-	dsn := fmt.Sprintf("%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)", s.cfg.DBFile)
+	dsn := fmt.Sprintf("%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=busy_timeout(5000)&_txlock=immediate", s.cfg.DBFile)
 
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -60,10 +61,25 @@ func (s *SQLiteDriver) InitSchema() error {
 		data_month TEXT NOT NULL,
 		filename TEXT NOT NULL,
 		status TEXT NOT NULL,
-		processed_at DATETIME DEFAULT CURRENT_TIMESTAMP
-	);`
+		processed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		run_id TEXT NOT NULL DEFAULT '',
+		owner TEXT NOT NULL DEFAULT '',
+		claimed_at DATETIME,
+		finished_at DATETIME
+	);
+	CREATE UNIQUE INDEX IF NOT EXISTS uq_etl_files_month_file ON etl_processed_files(data_month, filename);`
 	if _, err := s.db.Exec(createMetaTable); err != nil {
 		return fmt.Errorf("failed creating etl_metadata/etl_processed_files tables: %w", err)
+	}
+
+	// Migrate databases created before the claim/ownership columns existed:
+	// adding the columns is additive and safe. The unique index above cannot
+	// be created on a legacy table that still has duplicate (month,file)
+	// rows, so rerun the index creation after the migration and skip it (with
+	// a warning) if legacy duplicates are still present — the claim logic
+	// itself tolerates them by taking the latest row.
+	if err := s.migrateProcessedFilesSchema(); err != nil {
+		return err
 	}
 
 	for _, t := range schema.Tables {
@@ -183,8 +199,305 @@ func (s *SQLiteDriver) IsFileProcessed(dataMonth string, filename string) (bool,
 	return count > 0, nil
 }
 
+func (s *SQLiteDriver) GetFileStatus(dataMonth string, filename string) (string, error) {
+	var status string
+	err := s.db.QueryRow(
+		"SELECT status FROM etl_processed_files WHERE data_month = ? AND filename = ? ORDER BY id DESC LIMIT 1",
+		dataMonth, filename,
+	).Scan(&status)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return status, nil
+}
+
+// ensureProcessedFilesColumns adds the run/owner/claim columns that older
+// databases (created before claim-based ownership) don't have yet. It is
+// additive and idempotent: PRAGMA table_info is read first so a column is
+// only added when genuinely missing.
+func (s *SQLiteDriver) ensureProcessedFilesColumns() error {
+	cols := map[string]string{
+		"run_id":      "TEXT NOT NULL DEFAULT ''",
+		"owner":       "TEXT NOT NULL DEFAULT ''",
+		"claimed_at":  "DATETIME",
+		"finished_at": "DATETIME",
+	}
+
+	existing := map[string]bool{}
+	rows, err := s.db.Query("PRAGMA table_info(etl_processed_files)")
+	if err != nil {
+		return fmt.Errorf("failed reading etl_processed_files schema: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for name, def := range cols {
+		if existing[name] {
+			continue
+		}
+		if _, err := s.db.Exec(fmt.Sprintf("ALTER TABLE etl_processed_files ADD COLUMN %s %s", name, def)); err != nil {
+			return fmt.Errorf("failed adding column %s to etl_processed_files: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func (s *SQLiteDriver) migrateProcessedFilesSchema() error {
+	if err := s.ensureProcessedFilesColumns(); err != nil {
+		return err
+	}
+	// Collapse legacy duplicate (month,file) rows (previous versions allowed
+	// repeated INSERTs with no uniqueness) so the unique claim index can be
+	// created. Keep the strongest status (SUCCESS beats everything, since a
+	// SUCCESS is a terminal outcome that must gate re-import) and the newest
+	// row's details.
+	_, err := s.db.Exec(`
+		DELETE FROM etl_processed_files
+		WHERE id NOT IN (
+			SELECT MAX(id) FROM etl_processed_files GROUP BY data_month, filename
+		)
+		AND NOT EXISTS (
+			SELECT 1 FROM etl_processed_files f
+			WHERE f.data_month = etl_processed_files.data_month
+			  AND f.filename = etl_processed_files.filename
+			  AND f.status = 'SUCCESS'
+		);
+	`)
+	if err != nil {
+		log.Printf("[SQLite] Warning ao deduplicar etl_processed_files: %v", err)
+	}
+	if _, err := s.db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS uq_etl_files_month_file ON etl_processed_files(data_month, filename);"); err != nil {
+		log.Printf("[SQLite] Warning: não foi possível criar índice único de arquivos (duplicatas legadas?): %v", err)
+	}
+	return nil
+}
+
+// ClaimFile atomically reserves (data_month, filename) for runID/owner.
+// SQLite serializes concurrently-visible transactions through its single
+// writer connection (and the DSN's _txlock=immediate makes every Begin take
+// the write lock up front), so two import workers racing to claim the same
+// file produce exactly one winning INSERT. A file is claimable only when it
+// has no row yet or when its row is a retryable FAILED terminal outcome.
+// A SUCCESS row is terminal (never reimported); a CLAIMED/IN_PROGRESS row
+// belongs to a live run (RecoverInterruptedRuns already released stale
+// claims before any claiming happens), so both are refused — including this
+// run's own earlier claim, making re-entry idempotent.
+func (s *SQLiteDriver) ClaimFile(dataMonth string, filename string, runID string, owner string) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, fmt.Errorf("failed starting sqlite transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	var status string
+	err = tx.QueryRow(
+		"SELECT status FROM etl_processed_files WHERE data_month = ? AND filename = ? ORDER BY id DESC LIMIT 1",
+		dataMonth, filename,
+	).Scan(&status)
+
+	switch {
+	case err == sql.ErrNoRows:
+		// No record yet: claimable.
+	case err != nil:
+		return false, err
+	case status == FileStatusFailed:
+		// A previous run tried and failed; this run retries it.
+	default:
+		// SUCCESS (terminal) or a live CLAIMED/IN_PROGRESS claim (including
+		// this run's own): not claimable.
+		return false, nil
+	}
+
+	if _, err := tx.Exec(
+		`INSERT INTO etl_processed_files (data_month, filename, status, run_id, owner, claimed_at)
+		 VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		 ON CONFLICT(data_month, filename) DO UPDATE SET
+		   status = excluded.status,
+		   run_id = excluded.run_id,
+		   owner = excluded.owner,
+		   claimed_at = excluded.claimed_at,
+		   finished_at = NULL
+		 WHERE etl_processed_files.status = 'FAILED'`,
+		dataMonth, filename, FileStatusClaimed, runID, owner,
+	); err != nil {
+		return false, fmt.Errorf("failed recording file claim for %s: %w", filename, err)
+	}
+
+	return true, tx.Commit()
+}
+
+// MarkFileInProgress transitions an owned claim to IN_PROGRESS (import
+// started). A no-op when the claim is no longer owned by runID.
+func (s *SQLiteDriver) MarkFileInProgress(dataMonth string, filename string, runID string) error {
+	_, err := s.db.Exec(
+		`UPDATE etl_processed_files SET status = ?, claimed_at = claimed_at, finished_at = NULL
+		 WHERE data_month = ? AND filename = ? AND run_id = ? AND status IN (?, ?)`,
+		FileStatusInProgress, dataMonth, filename, runID, FileStatusClaimed, FileStatusInProgress,
+	)
+	return err
+}
+
+func (s *SQLiteDriver) MarkFileSuccess(dataMonth string, filename string, runID string) error {
+	_, err := s.db.Exec(
+		`UPDATE etl_processed_files SET status = ?, finished_at = CURRENT_TIMESTAMP
+		 WHERE data_month = ? AND filename = ? AND run_id = ? AND status <> ?`,
+		FileStatusSuccess, dataMonth, filename, runID, FileStatusSuccess,
+	)
+	return err
+}
+
+// MarkFileFailed records a FAILED terminal outcome for an owned claim. The
+// row is kept (not deleted) so the file is visibly "tried and failed" and
+// retried next run; ClaimFile accepts FAILED rows as claimable.
+func (s *SQLiteDriver) MarkFileFailed(dataMonth string, filename string, runID string) error {
+	_, err := s.db.Exec(
+		`UPDATE etl_processed_files SET status = ?, finished_at = CURRENT_TIMESTAMP
+		 WHERE data_month = ? AND filename = ? AND run_id = ? AND status <> ?`,
+		FileStatusFailed, dataMonth, filename, runID, FileStatusSuccess,
+	)
+	return err
+}
+
+// RecoverInterruptedRuns releases every non-terminal claim that is owned by a
+// different run AND has not been heartbeat-refreshed since staleBefore.
+// SUCCESS rows are untouched; a live run's claims keep a fresh claimed_at and
+// are left alone. The released files' rows are deleted (not marked FAILED):
+// a dead run never reached a verdict, so the next run must treat them as
+// genuinely pending.
+func (s *SQLiteDriver) RecoverInterruptedRuns(currentRunID string, staleBefore time.Time) ([]InterruptedClaim, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("failed starting sqlite transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	staleStr := staleBefore.UTC().Format(time.DateTime)
+	rows, err := tx.Query(
+		`SELECT filename, run_id FROM etl_processed_files
+		 WHERE status IN (?, ?) AND run_id <> ?
+		   AND (claimed_at IS NULL OR claimed_at < ?)`,
+		FileStatusClaimed, FileStatusInProgress, currentRunID, staleStr,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	var released []InterruptedClaim
+	for rows.Next() {
+		var claim InterruptedClaim
+		if err := rows.Scan(&claim.Filename, &claim.RunID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		released = append(released, claim)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	if len(released) == 0 {
+		return nil, tx.Commit()
+	}
+
+	if _, err := tx.Exec(
+		`DELETE FROM etl_processed_files
+		 WHERE status IN (?, ?) AND run_id <> ?
+		   AND (claimed_at IS NULL OR claimed_at < ?)`,
+		FileStatusClaimed, FileStatusInProgress, currentRunID, staleStr,
+	); err != nil {
+		return nil, err
+	}
+
+	return released, tx.Commit()
+}
+
+// HeartbeatFileClaims refreshes claimed_at on this run's non-terminal claims.
+func (s *SQLiteDriver) HeartbeatFileClaims(runID string) error {
+	_, err := s.db.Exec(
+		`UPDATE etl_processed_files SET claimed_at = CURRENT_TIMESTAMP
+		 WHERE run_id = ? AND status IN (?, ?)`,
+		runID, FileStatusClaimed, FileStatusInProgress,
+	)
+	return err
+}
+
+func (s *SQLiteDriver) LatestClaimMonth() (string, error) {
+	var month string
+	err := s.db.QueryRow("SELECT data_month FROM etl_processed_files ORDER BY data_month DESC LIMIT 1").Scan(&month)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return month, nil
+}
+
+func (s *SQLiteDriver) CountProcessedFiles(dataMonth string) (int64, error) {
+	var count int64
+	err := s.db.QueryRow(
+		"SELECT COUNT(*) FROM etl_processed_files WHERE data_month = ? AND status = ?",
+		dataMonth, FileStatusSuccess,
+	).Scan(&count)
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func (s *SQLiteDriver) GetClaimSummary(dataMonth string) (map[string]int64, error) {
+	rows, err := s.db.Query(
+		"SELECT status, COUNT(*) FROM etl_processed_files WHERE data_month = ? GROUP BY status",
+		dataMonth,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	summary := map[string]int64{}
+	for rows.Next() {
+		var status string
+		var n int64
+		if err := rows.Scan(&status, &n); err != nil {
+			return nil, err
+		}
+		summary[status] = n
+	}
+	return summary, rows.Err()
+}
+
+// SaveProcessedFile records a terminal outcome for a file outside the
+// claim/run model — kept for callers that just want to mark a file done
+// (e.g. tests and one-off tooling). A SUCCESS here is the same terminal
+// row IsFileProcessed/CountProcessedFiles read, so it correctly gates
+// re-import. The pipeline itself uses ClaimFile + MarkFileSuccess.
 func (s *SQLiteDriver) SaveProcessedFile(dataMonth string, filename string, status string) error {
-	_, err := s.db.Exec("INSERT INTO etl_processed_files (data_month, filename, status) VALUES (?, ?, ?)", dataMonth, filename, status)
+	_, err := s.db.Exec(
+		`INSERT INTO etl_processed_files (data_month, filename, status, finished_at)
+		 VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+		 ON CONFLICT(data_month, filename) DO UPDATE SET
+		   status = excluded.status,
+		   finished_at = excluded.finished_at`,
+		dataMonth, filename, status,
+	)
 	return err
 }
 

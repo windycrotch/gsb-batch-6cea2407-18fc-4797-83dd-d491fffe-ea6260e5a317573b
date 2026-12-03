@@ -127,6 +127,36 @@ A instância B nunca chega a listar/baixar arquivo nenhum — `TryAcquire` retor
 
 Se a instância A cair no meio da carga (crash, OOM, `docker restart`), o heartbeat para de renovar o `EXPIRE` e a chave expira sozinha em até 5 minutos (o TTL) — na próxima janela do cron, B consegue adquirir o lock normalmente. Não existe lock "travado pra sempre" por uma instância que morreu.
 
+## Propriedade de arquivos por execução (`etl_processed_files`)
+
+O lock de `pkg/lock` garante **uma execução por vez**; ele não diz nada sobre **qual arquivo pertence a qual execução**. Isso importa porque boot, cron e `POST /trigger-etl` podem disparar `Run()` quase juntos, e porque uma execução pode morrer no meio deixando arquivos baixados mas não confirmados. `etl_processed_files` passou a carregar essa semântica: cada arquivo tem uma linha com `status`, `run_id` (a execução dona) e `owner` (o worker).
+
+### Estados e transições
+
+```
+(sem linha) --ClaimFile--> CLAIMED --MarkFileInProgress--> IN_PROGRESS
+                               |                               |
+                               +----------MarkFileSuccess-----> SUCCESS (terminal)
+                               +----------MarkFileFailed------> FAILED  (terminal, retryable)
+```
+
+- **CLAIMED** é gravado em uma única operação atômica **antes do download** (não só antes da importação). A partir daí o arquivo é inegavelmente daquela `run_id`; uma segunda execução concorrente que tente reclamá-lo recebe `false` e o ignora — não baixa, não importa, não insere linhas.
+- **SUCCESS** é terminal e só é gravado quando o arquivo inteiro (todos os arquivos extraídos com schema casado) terminou de importar. `IsFileProcessed` e `CountProcessedFiles` leem exatamente essa linha, então o número de "arquivos processados" no `GET /api/v1/status` **não pode** divergir do que de fato foi confirmado.
+- **FAILED** é terminal mas **retryable**: a linha fica registrada (com `finish_time`) para auditoria, `ClaimFile` aceita `FAILED` como reclamável, e o arquivo nunca é contado como processado. Ou seja: falha de importação ≠ sucesso, e a próxima execução tenta de novo.
+- Um arquivo que ainda esteja `CLAIMED`/`IN_PROGRESS` **de uma execução viva** é recusado por `ClaimFile` (inclusive pela própria execução, tornando a reentrada idempotente).
+
+### Recuperação de execuções interrompidas
+
+Se um processo morre no meio, sobram linhas `CLAIMED`/`IN_PROGRESS`. `RecoverInterruptedRuns(runID, staleBefore)`, chamado no início de toda execução (depois de adquirir o lock), apaga essas linhas **desde que** a `claimed_at` delas esteja mais velha que o limiar configurado em `FILE_CLAIM_STALE_AFTER`. Para distinguir "execução lenta" de "execução morta", a execução viva renova `claimed_at` a cada 30 s (`HeartbeatFileClaims`), como o heartbeat do lock Redis. Assim, um segundo processo que só começou porque o TTL do lock expirou não rouba arquivos de uma execução que na verdade ainda está viva — só recupera o que parou de dar sinal. Os artefatos (`.zip`, `.tmp`, diretório de extração) desses arquivos recuperados são removidos antes de voltarem para a fila de pendentes.
+
+### Encerramento ordenado (SIGINT/SIGTERM)
+
+`Pipeline.RequestStop` (chamado pelo `Scheduler` ao receber o sinal) cancela o contexto da execução. O downloader para de **reclamar novos** downloads (`select` em `ctx.Done()`), mas um download **já iniciado** termina (não é abortado), e o import worker correspondente roda até o fim, gravando `SUCCESS` ou `FAILED`. Só então a execução faz uma varredura final: qualquer arquivo `CLAIMED` que nunca chegou a ser processado por causa da parada é marcado `FAILED`, liberando a linha para nova tentativa. Depois disso o lock é liberado e o processo pode sair. Ao reiniciar: `SUCCESS` não é rebaixado nem reimportado; `FAILED`/ausentes voltam a ser pendentes.
+
+### Índice único
+
+`etl_processed_files` tem índice único em `(data_month, filename)` (SQLite/Postgres/MySQL; no ClickHouse é `ReplacingMergeTree` com ORDER BY `(data_month, filename)` e leitura `FINAL`). Bancos antigos são migrados no `InitSchema` — colunas adicionadas e duplicatas herdadas deduplicadas mantendo a linha `SUCCESS`.
+
 ## Busca por nome e Meilisearch (`pkg/search`)
 
 Quando `MEILISEARCH_HOST` está configurado, `GET /api/v1/busca` usa o Meilisearch em vez da aceleração SQL do driver (ver [`docs/API.md`](API.md#como-a-busca-é-acelerada-varia-por-driver-e-se-o-meilisearch-está-configurado)). Isso exige manter o índice do Meilisearch sincronizado com o banco relacional, que é a fonte de verdade — o Meilisearch é só uma cópia denormalizada otimizada pra busca.
@@ -161,7 +191,18 @@ type DBDriver interface {
 	BatchLimit(numCols int) int
 	GetLatestProcessedMonth() (string, error)
 	SaveProcessedMonth(month string) error
+	// Propriedade de arquivo por execução (ver seção acima):
+	ClaimFile(dataMonth, filename, runID, owner string) (bool, error)
+	MarkFileInProgress(dataMonth, filename, runID string) error
+	MarkFileSuccess(dataMonth, filename, runID string) error
+	MarkFileFailed(dataMonth, filename, runID string) error
+	RecoverInterruptedRuns(currentRunID string, staleBefore time.Time) ([]InterruptedClaim, error)
+	HeartbeatFileClaims(runID string) error
 	IsFileProcessed(dataMonth string, filename string) (bool, error)
+	GetFileStatus(dataMonth string, filename string) (string, error)
+	CountProcessedFiles(dataMonth string) (int64, error)
+	LatestClaimMonth() (string, error)
+	GetClaimSummary(dataMonth string) (map[string]int64, error)
 	SaveProcessedFile(dataMonth string, filename string, status string) error
 	InsertBatch(table schema.TableSpec, rows [][]string) error
 	GetCNPJ(cnpj string) (map[string]interface{}, error)

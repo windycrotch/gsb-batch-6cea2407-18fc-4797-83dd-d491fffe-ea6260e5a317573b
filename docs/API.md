@@ -94,10 +94,15 @@ curl -H "X-API-Token: $API_TOKEN" http://localhost:8080/api/v1/status
     "total_estabelecimentos": 61042318,
     "total_socios": 24118732,
     "ultima_competencia": "2026-08",
+    "arquivos_processados": 28,
+    "competencia_arquivos": "2026-08",
+    "arquivos_estados": {"SUCCESS": 28, "FAILED": 1, "CLAIMED": 0},
     "driver": "MySQL"
   }
 }
 ```
+
+`arquivos_processados` conta apenas arquivos que chegaram ao estado terminal `SUCCESS` da competência em `competencia_arquivos` — ele é derivado da mesma linha que impede a reimportação, então **nunca** inclui um arquivo que ainda está baixando/importando (`CLAIMED`/`IN_PROGRESS`) nem um que falhou (`FAILED`). `arquivos_estados` expõe o detalhamento por estado, para diferenciar "em andamento" de "realmente concluído".
 
 Este é o endpoint usado pelo dashboard tanto para validar o token no login quanto para atualizar os contadores periodicamente.
 

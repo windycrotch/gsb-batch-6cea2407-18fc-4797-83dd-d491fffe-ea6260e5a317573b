@@ -5,6 +5,8 @@ import (
 	"flag"
 	"log"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -111,7 +113,24 @@ func main() {
 
 	if cfg.RunOnce {
 		log.Println("[INFO] Modo --once ativado. Executando o pipeline uma única vez...")
-		if err := pipeline.Run(); err != nil {
+
+		// SIGINT/SIGTERM during a --once run must not abandon the process
+		// mid-import: ask the run to stop claiming new files, let the files
+		// it already owns settle, then return. Whatever did not reach
+		// SUCCESS is recovered/reprocessed on the next invocation.
+		stopCtx, stopCancel := context.WithCancel(context.Background())
+		defer stopCancel()
+		stopSignals := make(chan os.Signal, 1)
+		signal.Notify(stopSignals, syscall.SIGINT, syscall.SIGTERM)
+		go func() {
+			select {
+			case <-stopSignals:
+				stopCancel()
+			case <-stopCtx.Done():
+			}
+		}()
+
+		if err := pipeline.RunContext(stopCtx); err != nil {
 			log.Printf("[WARNING] Ocorreu uma falha no pipeline: %v", err)
 		}
 		log.Println("[INFO] Pipeline concluído. Encerrando aplicação.")

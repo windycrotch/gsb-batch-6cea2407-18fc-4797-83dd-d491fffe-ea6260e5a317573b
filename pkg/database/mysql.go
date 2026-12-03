@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -144,7 +145,12 @@ func (m *MySQLDriver) InitSchema() error {
 		data_month VARCHAR(7) NOT NULL,
 		filename VARCHAR(255) NOT NULL,
 		status VARCHAR(32) NOT NULL,
-		processed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		processed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		run_id VARCHAR(128) NOT NULL DEFAULT '',
+		owner VARCHAR(64) NOT NULL DEFAULT '',
+		claimed_at DATETIME NULL,
+		finished_at DATETIME NULL,
+		UNIQUE KEY uq_etl_files_month_file (data_month, filename)
 	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 	CREATE TABLE IF NOT EXISTS etl_change_log (
 		id BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -159,6 +165,10 @@ func (m *MySQLDriver) InitSchema() error {
 	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;`
 	if _, err := m.db.Exec(createMetaTable); err != nil {
 		return fmt.Errorf("failed creating etl_metadata/etl_processed_files tables: %w", err)
+	}
+
+	if err := m.ensureProcessedFilesColumns(); err != nil {
+		return err
 	}
 
 	for _, t := range schema.Tables {
@@ -310,6 +320,215 @@ func (m *MySQLDriver) IsFileProcessed(dataMonth string, filename string) (bool, 
 func (m *MySQLDriver) SaveProcessedFile(dataMonth string, filename string, status string) error {
 	_, err := m.db.Exec("INSERT INTO etl_processed_files (data_month, filename, status) VALUES (?, ?, ?)", dataMonth, filename, status)
 	return err
+}
+
+func (m *MySQLDriver) GetFileStatus(dataMonth string, filename string) (string, error) {
+	var status string
+	err := m.db.QueryRow(
+		"SELECT status FROM etl_processed_files WHERE data_month = ? AND filename = ? ORDER BY id DESC LIMIT 1",
+		dataMonth, filename,
+	).Scan(&status)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return status, nil
+}
+
+// ensureProcessedFilesColumns migrates a legacy etl_processed_files table
+// (no run/owner columns, no uniqueness) in place. MySQL has no ADD COLUMN IF
+// NOT EXISTS, so each ADD is attempted and a "Duplicate column" error is
+// treated as "already migrated". The unique key is added the same way;
+// legacy duplicates are collapsed first (keeping a SUCCESS row when present).
+func (m *MySQLDriver) ensureProcessedFilesColumns() error {
+	addColumns := []string{
+		"ALTER TABLE etl_processed_files ADD COLUMN run_id VARCHAR(128) NOT NULL DEFAULT ''",
+		"ALTER TABLE etl_processed_files ADD COLUMN owner VARCHAR(64) NOT NULL DEFAULT ''",
+		"ALTER TABLE etl_processed_files ADD COLUMN claimed_at DATETIME NULL",
+		"ALTER TABLE etl_processed_files ADD COLUMN finished_at DATETIME NULL",
+	}
+	for _, stmt := range addColumns {
+		if _, err := m.db.Exec(stmt); err != nil && !isDuplicateColumnErr(err) {
+			return fmt.Errorf("failed migrating etl_processed_files: %w", err)
+		}
+	}
+
+	_, _ = m.db.Exec(`
+		DELETE f FROM etl_processed_files f
+		JOIN etl_processed_files g
+		  ON f.data_month = g.data_month AND f.filename = g.filename AND f.id < g.id
+		WHERE g.status = 'SUCCESS' OR (f.status <> 'SUCCESS' AND g.status <> 'SUCCESS')`)
+
+	if _, err := m.db.Exec("ALTER TABLE etl_processed_files ADD UNIQUE KEY uq_etl_files_month_file (data_month, filename)"); err != nil && !isDuplicateColumnErr(err) {
+		log.Printf("[MySQL] Warning: não foi possível criar chave única de arquivos: %v", err)
+	}
+	return nil
+}
+
+func isDuplicateColumnErr(err error) bool {
+	s := err.Error()
+	return strings.Contains(s, "Duplicate column") || strings.Contains(s, "Duplicate key name")
+}
+
+// ClaimFile atomically reserves (data_month, filename) for runID/owner.
+//
+// Strategy: a plain INSERT is the atomic arbiter between two importers
+// inserting the same claim — the unique key on (data_month, filename) lets
+// exactly one INSERT succeed. On a duplicate-key error, the claim is taken
+// over only if the existing row is a retryable FAILED terminal outcome.
+// SUCCESS (terminal) and live CLAIMED/IN_PROGRESS rows (RecoverInterruptedRuns
+// already released stale ones) are refused — including this run's own earlier
+// claim, making re-entry a no-op.
+func (m *MySQLDriver) ClaimFile(dataMonth string, filename string, runID string, owner string) (bool, error) {
+	_, err := m.db.Exec(
+		`INSERT INTO etl_processed_files (data_month, filename, status, run_id, owner, claimed_at, finished_at)
+		 VALUES (?, ?, ?, ?, ?, NOW(), NULL)`,
+		dataMonth, filename, FileStatusClaimed, runID, owner,
+	)
+	if err == nil {
+		return true, nil
+	}
+
+	var myErr *mysqldriver.MySQLError
+	if !errors.As(err, &myErr) || myErr.Number != 1062 { // 1062 = ER_DUP_ENTRY
+		return false, fmt.Errorf("failed recording file claim for %s: %w", filename, err)
+	}
+
+	res, err := m.db.Exec(
+		`UPDATE etl_processed_files
+		    SET status = ?, run_id = ?, owner = ?, claimed_at = NOW(), finished_at = NULL
+		  WHERE data_month = ? AND filename = ? AND status = 'FAILED'`,
+		FileStatusClaimed, runID, owner, dataMonth, filename,
+	)
+	if err != nil {
+		return false, fmt.Errorf("failed taking over file claim for %s: %w", filename, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected > 0, nil
+}
+
+func (m *MySQLDriver) MarkFileInProgress(dataMonth string, filename string, runID string) error {
+	_, err := m.db.Exec(
+		`UPDATE etl_processed_files SET status = ?
+		 WHERE data_month = ? AND filename = ? AND run_id = ? AND status <> 'SUCCESS'`,
+		FileStatusInProgress, dataMonth, filename, runID,
+	)
+	return err
+}
+
+func (m *MySQLDriver) MarkFileSuccess(dataMonth string, filename string, runID string) error {
+	_, err := m.db.Exec(
+		`UPDATE etl_processed_files SET status = ?, finished_at = NOW()
+		 WHERE data_month = ? AND filename = ? AND run_id = ? AND status <> 'SUCCESS'`,
+		FileStatusSuccess, dataMonth, filename, runID,
+	)
+	return err
+}
+
+func (m *MySQLDriver) MarkFileFailed(dataMonth string, filename string, runID string) error {
+	_, err := m.db.Exec(
+		`UPDATE etl_processed_files SET status = ?, finished_at = NOW()
+		 WHERE data_month = ? AND filename = ? AND run_id = ? AND status <> 'SUCCESS'`,
+		FileStatusFailed, dataMonth, filename, runID,
+	)
+	return err
+}
+
+func (m *MySQLDriver) RecoverInterruptedRuns(currentRunID string, staleBefore time.Time) ([]InterruptedClaim, error) {
+	where := `status IN ('CLAIMED', 'IN_PROGRESS') AND run_id <> ? AND (claimed_at IS NULL OR claimed_at < ?)`
+	rows, err := m.db.Query(
+		`SELECT filename, run_id FROM etl_processed_files WHERE `+where,
+		currentRunID, staleBefore.UTC(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	var released []InterruptedClaim
+	for rows.Next() {
+		var claim InterruptedClaim
+		if err := rows.Scan(&claim.Filename, &claim.RunID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		released = append(released, claim)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	if len(released) == 0 {
+		return nil, nil
+	}
+
+	if _, err := m.db.Exec(
+		`DELETE FROM etl_processed_files WHERE `+where,
+		currentRunID, staleBefore.UTC(),
+	); err != nil {
+		return nil, err
+	}
+	return released, nil
+}
+
+func (m *MySQLDriver) HeartbeatFileClaims(runID string) error {
+	_, err := m.db.Exec(
+		`UPDATE etl_processed_files SET claimed_at = NOW()
+		 WHERE run_id = ? AND status IN ('CLAIMED', 'IN_PROGRESS')`,
+		runID,
+	)
+	return err
+}
+
+func (m *MySQLDriver) LatestClaimMonth() (string, error) {
+	var month string
+	err := m.db.QueryRow("SELECT data_month FROM etl_processed_files ORDER BY data_month DESC LIMIT 1").Scan(&month)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return month, nil
+}
+
+func (m *MySQLDriver) CountProcessedFiles(dataMonth string) (int64, error) {
+	var count int64
+	err := m.db.QueryRow(
+		"SELECT COUNT(*) FROM etl_processed_files WHERE data_month = ? AND status = 'SUCCESS'",
+		dataMonth,
+	).Scan(&count)
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func (m *MySQLDriver) GetClaimSummary(dataMonth string) (map[string]int64, error) {
+	rows, err := m.db.Query(
+		"SELECT status, COUNT(*) FROM etl_processed_files WHERE data_month = ? GROUP BY status",
+		dataMonth,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	summary := map[string]int64{}
+	for rows.Next() {
+		var status string
+		var n int64
+		if err := rows.Scan(&status, &n); err != nil {
+			return nil, err
+		}
+		summary[status] = n
+	}
+	return summary, rows.Err()
 }
 
 // BatchLimit: LOAD DATA LOCAL INFILE has no placeholder ceiling (it streams

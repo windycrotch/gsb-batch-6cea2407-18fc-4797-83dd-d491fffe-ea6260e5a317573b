@@ -12,6 +12,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const totalEstab = document.getElementById('totalEstab');
   const totalSocios = document.getElementById('totalSocios');
   const ultimaCompetencia = document.getElementById('ultimaCompetencia');
+  const arquivosProcessados = document.getElementById('arquivosProcessados');
 
   let apiToken = localStorage.getItem('cnpj_api_token') || '';
   let activeSSE = null;
@@ -136,6 +137,12 @@ document.addEventListener('DOMContentLoaded', () => {
     totalEstab.textContent = (stats.total_estabelecimentos || 0).toLocaleString('pt-BR');
     totalSocios.textContent = (stats.total_socios || 0).toLocaleString('pt-BR');
     ultimaCompetencia.textContent = stats.ultima_competencia || 'Pendente';
+    if (arquivosProcessados) {
+      const n = stats.arquivos_processados;
+      arquivosProcessados.textContent = (n === undefined || n === null)
+        ? '---'
+        : n.toLocaleString('pt-BR');
+    }
   }
 
   function startSSE(token) {

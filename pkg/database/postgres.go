@@ -83,8 +83,13 @@ func (p *PostgresDriver) InitSchema() error {
 		data_month VARCHAR(7) NOT NULL,
 		filename VARCHAR(255) NOT NULL,
 		status VARCHAR(32) NOT NULL,
-		processed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+		processed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+		run_id VARCHAR(128) NOT NULL DEFAULT '',
+		owner VARCHAR(64) NOT NULL DEFAULT '',
+		claimed_at TIMESTAMP,
+		finished_at TIMESTAMP
 	);
+	CREATE UNIQUE INDEX IF NOT EXISTS uq_etl_files_month_file ON etl_processed_files(data_month, filename);
 	CREATE TABLE IF NOT EXISTS etl_change_log (
 		id BIGSERIAL PRIMARY KEY,
 		cnpj_basico VARCHAR(8) NOT NULL,
@@ -98,6 +103,10 @@ func (p *PostgresDriver) InitSchema() error {
 	CREATE INDEX IF NOT EXISTS idx_change_log_cnpj ON etl_change_log(cnpj_basico);`
 	if _, err := p.db.Exec(createMetaTable); err != nil {
 		return fmt.Errorf("failed creating etl_metadata/etl_processed_files tables: %w", err)
+	}
+
+	if err := p.ensureProcessedFilesColumns(); err != nil {
+		return err
 	}
 
 	for _, t := range schema.Tables {
@@ -236,6 +245,202 @@ func (p *PostgresDriver) IsFileProcessed(dataMonth string, filename string) (boo
 		return false, err
 	}
 	return count > 0, nil
+}
+
+func (p *PostgresDriver) GetFileStatus(dataMonth string, filename string) (string, error) {
+	var status string
+	err := p.db.QueryRow(
+		"SELECT status FROM etl_processed_files WHERE data_month = $1 AND filename = $2 ORDER BY id DESC LIMIT 1",
+		dataMonth, filename,
+	).Scan(&status)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return status, nil
+}
+
+// ensureProcessedFilesColumns adds the run/owner/claim columns older
+// databases don't have yet, and makes (data_month, filename) unique so the
+// upsert-based claim below has a real conflict target. Postgres supports
+// ADD COLUMN IF NOT EXISTS and a partial-safe unique index; legacy
+// duplicate rows are collapsed keeping the most advanced status.
+func (p *PostgresDriver) ensureProcessedFilesColumns() error {
+	stmts := []string{
+		"ALTER TABLE etl_processed_files ADD COLUMN IF NOT EXISTS run_id VARCHAR(128) NOT NULL DEFAULT '';",
+		"ALTER TABLE etl_processed_files ADD COLUMN IF NOT EXISTS owner VARCHAR(64) NOT NULL DEFAULT '';",
+		"ALTER TABLE etl_processed_files ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMP;",
+		"ALTER TABLE etl_processed_files ADD COLUMN IF NOT EXISTS finished_at TIMESTAMP;",
+	}
+	for _, stmt := range stmts {
+		if _, err := p.db.Exec(stmt); err != nil {
+			return fmt.Errorf("failed migrating etl_processed_files: %w", err)
+		}
+	}
+
+	// Collapse legacy duplicates so the unique index can be created. Keep
+	// exactly one row per (month,file), preferring a SUCCESS row, then the
+	// latest id.
+	_, err := p.db.Exec(`
+		DELETE FROM etl_processed_files f
+		USING etl_processed_files g
+		WHERE f.data_month = g.data_month
+		  AND f.filename = g.filename
+		  AND f.id < g.id
+		  AND (
+		    g.status = 'SUCCESS'
+		    OR (f.status <> 'SUCCESS' AND g.status <> 'SUCCESS')
+		  );`)
+	if err != nil {
+		log.Printf("[PostgreSQL] Warning ao deduplicar etl_processed_files: %v", err)
+	}
+	if _, err := p.db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS uq_etl_files_month_file ON etl_processed_files(data_month, filename);"); err != nil {
+		log.Printf("[PostgreSQL] Warning: não foi possível criar índice único de arquivos: %v", err)
+	}
+	return nil
+}
+
+// ClaimFile atomically reserves (data_month, filename) for runID/owner.
+// The INSERT ... ON CONFLICT DO UPDATE is a single atomic statement: when
+// two runs race for the same file, exactly one sees its INSERT take effect
+// and gets the post-update status (CLAIMED for its own row); the other's
+// update fails the WHERE filter and returns no row. A file is claimable only
+// when it has no row, or its row is a retryable FAILED terminal outcome.
+// SUCCESS (terminal) and live CLAIMED/IN_PROGRESS rows (RecoverInterruptedRuns
+// already released stale ones) are refused — including this run's own earlier
+// claim, so re-entry is a no-op.
+func (p *PostgresDriver) ClaimFile(dataMonth string, filename string, runID string, owner string) (bool, error) {
+	var status string
+	err := p.db.QueryRow(
+		`INSERT INTO etl_processed_files (data_month, filename, status, run_id, owner, claimed_at, finished_at)
+		 VALUES ($1, $2, $3, $4, $5, NOW(), NULL)
+		 ON CONFLICT (data_month, filename) DO UPDATE SET
+		   status = excluded.status,
+		   run_id = excluded.run_id,
+		   owner = excluded.owner,
+		   claimed_at = excluded.claimed_at,
+		   finished_at = NULL
+		 WHERE etl_processed_files.status = 'FAILED'
+		 RETURNING status`,
+		dataMonth, filename, FileStatusClaimed, runID, owner,
+	).Scan(&status)
+
+	if err == sql.ErrNoRows {
+		// SUCCESS, or live-claimed (by this run or another) — not claimable.
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return status == FileStatusClaimed, nil
+}
+
+func (p *PostgresDriver) MarkFileInProgress(dataMonth string, filename string, runID string) error {
+	_, err := p.db.Exec(
+		`UPDATE etl_processed_files SET status = $1
+		 WHERE data_month = $2 AND filename = $3 AND run_id = $4 AND status <> 'SUCCESS'`,
+		FileStatusInProgress, dataMonth, filename, runID,
+	)
+	return err
+}
+
+func (p *PostgresDriver) MarkFileSuccess(dataMonth string, filename string, runID string) error {
+	_, err := p.db.Exec(
+		`UPDATE etl_processed_files SET status = $1, finished_at = NOW()
+		 WHERE data_month = $2 AND filename = $3 AND run_id = $4 AND status <> 'SUCCESS'`,
+		FileStatusSuccess, dataMonth, filename, runID,
+	)
+	return err
+}
+
+func (p *PostgresDriver) MarkFileFailed(dataMonth string, filename string, runID string) error {
+	_, err := p.db.Exec(
+		`UPDATE etl_processed_files SET status = $1, finished_at = NOW()
+		 WHERE data_month = $2 AND filename = $3 AND run_id = $4 AND status <> 'SUCCESS'`,
+		FileStatusFailed, dataMonth, filename, runID,
+	)
+	return err
+}
+
+func (p *PostgresDriver) RecoverInterruptedRuns(currentRunID string, staleBefore time.Time) ([]InterruptedClaim, error) {
+	rows, err := p.db.Query(
+		`DELETE FROM etl_processed_files
+		 WHERE status IN ('CLAIMED', 'IN_PROGRESS') AND run_id <> $1
+		   AND (claimed_at IS NULL OR claimed_at < $2)
+		 RETURNING filename, run_id`,
+		currentRunID, staleBefore.UTC(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var released []InterruptedClaim
+	for rows.Next() {
+		var claim InterruptedClaim
+		if err := rows.Scan(&claim.Filename, &claim.RunID); err != nil {
+			return nil, err
+		}
+		released = append(released, claim)
+	}
+	return released, rows.Err()
+}
+
+func (p *PostgresDriver) HeartbeatFileClaims(runID string) error {
+	_, err := p.db.Exec(
+		`UPDATE etl_processed_files SET claimed_at = NOW()
+		 WHERE run_id = $1 AND status IN ('CLAIMED', 'IN_PROGRESS')`,
+		runID,
+	)
+	return err
+}
+
+func (p *PostgresDriver) LatestClaimMonth() (string, error) {
+	var month string
+	err := p.db.QueryRow("SELECT data_month FROM etl_processed_files ORDER BY data_month DESC LIMIT 1").Scan(&month)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return month, nil
+}
+
+func (p *PostgresDriver) CountProcessedFiles(dataMonth string) (int64, error) {
+	var count int64
+	err := p.db.QueryRow(
+		"SELECT COUNT(*) FROM etl_processed_files WHERE data_month = $1 AND status = 'SUCCESS'",
+		dataMonth,
+	).Scan(&count)
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func (p *PostgresDriver) GetClaimSummary(dataMonth string) (map[string]int64, error) {
+	rows, err := p.db.Query(
+		"SELECT status, COUNT(*) FROM etl_processed_files WHERE data_month = $1 GROUP BY status",
+		dataMonth,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	summary := map[string]int64{}
+	for rows.Next() {
+		var status string
+		var n int64
+		if err := rows.Scan(&status, &n); err != nil {
+			return nil, err
+		}
+		summary[status] = n
+	}
+	return summary, rows.Err()
 }
 
 func (p *PostgresDriver) SaveProcessedFile(dataMonth string, filename string, status string) error {

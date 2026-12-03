@@ -66,6 +66,8 @@ O resultado prático: uma engine pensada para ser **rápida, enxuta em memória 
 - **Multi-banco** — PostgreSQL, MySQL (com `LOAD DATA LOCAL INFILE` nativo), SQLite e ClickHouse, trocados por uma variável de ambiente.
 - **Índices adiados** — índices secundários só são criados depois da carga completa, evitando manutenção de índice a cada `INSERT`.
 - **Idempotente e incremental** — cada arquivo processado com sucesso fica registrado; reexecuções pulam o que já foi feito, sem duplicar dados.
+- **Propriedade de arquivo por execução** — cada arquivo é reclamado atomicamente antes do download por uma `run_id`; disparos concorrentes (boot/cron/API) não processam o mesmo arquivo duas vezes, uma falha de importação nunca é contada como sucesso, e sobras de uma execução interrompida voltam para a fila em vez de ficarem "presas" ou reimportadas.
+- **Encerramento ordenado** — em `SIGINT`/`SIGTERM` a execução para de reclamar novos arquivos, espera os já reclamados chegarem a um desfecho (sucesso ou falha), libera o lock e só então sai.
 - **Auto-cleanup** — apaga `.zip`/`.csv` imediatamente após confirmar a inserção, essencial em VPS com disco limitado.
 - **Dashboard web embutido** — estatísticas ao vivo, console de logs via Server-Sent Events, testador de API — tudo compilado dentro do binário (`go:embed`).
 - **API REST autenticada** — consulta de CNPJ, busca por razão social/UF, status/estatísticas, disparo manual.
@@ -156,6 +158,7 @@ cp .env.example .env
 | `DOWNLOAD_WORKERS` | Goroutines paralelas para download **e** importação | `4` |
 | `BATCH_SIZE` | Teto de registros por lote. Valor efetivo por tabela depende do driver — ver [Performance](#-performance) | `10000` |
 | `AUTO_CLEANUP` | Apaga `.zip`/`.csv` logo após importar (`true`/`false`) | `true` |
+| `FILE_CLAIM_STALE_AFTER` | Tempo (ex.: `5m`) que um arquivo reclamado por uma execução que parou de enviar heartbeat é considerado abandonado e liberado para reprocessamento. Vazio = padrão embutido (5 min) | `5m` |
 | `CRON_SCHEDULE` | Expressão cron para checagem diária | `0 3 * * *` |
 | `RUN_ONCE` | Se `true`, roda uma vez e encerra (equivalente a `--once`) | `false` |
 | `REDIS_ADDR` | Endereço `host:porta` do Redis. **Opcional** — vazio = lock do pipeline fica local e rate limiting desativado | — |
@@ -299,6 +302,20 @@ go test ./...
 ```
 
 Os testes cobrem: mapeamento de arquivo→tabela, inserção em lote (inclusive concorrente e idempotência via `INSERT OR IGNORE`), paginação de documentos para busca, a formatação/detecção de fallback do `LOAD DATA` no MySQL, o lock distribuído e o rate limiter (contra um Redis real em memória via [miniredis](https://github.com/alicebob/miniredis)), e o cliente Meilisearch (contra um servidor HTTP fake simulando a API REST real). Não exigem infraestrutura externa — SQLite em arquivo temporário, Redis em memória, Meilisearch mockado.
+
+### Verificação da propriedade de carga (run ownership)
+
+A semântica de propriedade de arquivo por execução tem uma suíte dedicada, reproduzível sem infraestrutura externa (diretório temporário, serviço HTTP local simulando a Receita e SQLite):
+
+```bash
+./scripts/verify-load-ownership.sh
+# equivalente a:
+go test ./pkg/etl/        -run TestAcceptance              -v   # 5 cenários fim-a-fim
+go test ./pkg/database/   -run 'TestClaimFile|TestRecover'  -v   # claim atômico/recovery
+go test ./pkg/api/        -run TestStatsProcessed           -v   # contagem == SUCCESS
+```
+
+Os cenários (`pkg/etl/acceptance_test.go`) cobrem: sucesso importado uma única vez; falha de importação não contada e sem resíduos em disco; disparos concorrentes importando cada arquivo uma vez; parada no meio (`SIGINT`/cancel) com os arquivos em voo chegando a um desfecho e o lock liberado; e recuperação das sobras de uma execução que caiu. Ver [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#propriedade-de-arquivos-por-execução-etl_processed_files) para o modelo de estados.
 
 ## 🤝 Contribuindo
 

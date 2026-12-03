@@ -63,10 +63,28 @@ func (c *ClickHouseDriver) InitSchema() error {
 		data_month String,
 		filename String,
 		status String,
-		processed_at DateTime DEFAULT now()
-	) ENGINE = MergeTree() ORDER BY (data_month, filename);`
+		processed_at DateTime DEFAULT now(),
+		run_id String DEFAULT '',
+		owner String DEFAULT '',
+		claimed_at Nullable(DateTime),
+		finished_at Nullable(DateTime)
+	) ENGINE = ReplacingMergeTree() ORDER BY (data_month, filename);`
 	if _, err := c.db.Exec(createMetaTable); err != nil {
 		return fmt.Errorf("failed creating etl_metadata/etl_processed_files tables: %w", err)
+	}
+
+	// Older deployments used a plain MergeTree for etl_processed_files;
+	// adding columns is additive there, but the driver's read path relies
+	// on ReplacingMergeTree's newest-row-wins semantics to represent claim
+	// transitions. We cannot change the engine in place, so if the legacy
+	// table exists with MergeTree we keep using it (claims still work,
+	// just without automatic dedupe) and log a warning.
+	var engine string
+	_ = c.db.QueryRow(
+		"SELECT engine FROM system.tables WHERE database = currentDatabase() AND name = 'etl_processed_files'",
+	).Scan(&engine)
+	if engine == "MergeTree" {
+		log.Println("[ClickHouse] AVISO: etl_processed_files usa MergeTree legado; o controle de claims grava a linha mais recente, mas a deduplicação automática do ReplacingMergeTree não vale. Recrie a tabela para aproveitar FINAL com estado atual.")
 	}
 
 	for _, t := range schema.Tables {
@@ -175,6 +193,198 @@ func (c *ClickHouseDriver) IsFileProcessed(dataMonth string, filename string) (b
 func (c *ClickHouseDriver) SaveProcessedFile(dataMonth string, filename string, status string) error {
 	_, err := c.db.Exec("INSERT INTO etl_processed_files (id, data_month, filename, status) VALUES (?, ?, ?, ?)", time.Now().UnixNano(), dataMonth, filename, status)
 	return err
+}
+
+func (c *ClickHouseDriver) GetFileStatus(dataMonth string, filename string) (string, error) {
+	status, _, err := c.clickhouseClaimStatus(dataMonth, filename)
+	return status, err
+}
+
+// ClickHouse has no unique constraint and no UPDATE, so the claim
+// semantics are implemented on top of a ReplacingMergeTree keyed by
+// (data_month, filename) and versioned by `id`: the latest inserted row is
+// the current state. ClaimFile reads the current state (FINAL), and inserts
+// a CLAIMED row only when the file is unclaimed, FAILED (retry) or a stale
+// claim from another run. There is no compare-and-set here — the
+// single-flight pipeline run lock (pkg/lock) is what prevents two live
+// importers from racing on the same file in ClickHouse; the claim table
+// makes the ownership and terminal outcome durable and queryable.
+func (c *ClickHouseDriver) clickhouseClaimStatus(dataMonth, filename string) (string, string, error) {
+	var status, runID string
+	err := c.db.QueryRow(
+		`SELECT status, run_id FROM etl_processed_files FINAL
+		 WHERE data_month = ? AND filename = ? ORDER BY id DESC LIMIT 1`,
+		dataMonth, filename,
+	).Scan(&status, &runID)
+	if err == sql.ErrNoRows {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	return status, runID, nil
+}
+
+func (c *ClickHouseDriver) ClaimFile(dataMonth string, filename string, runID string, owner string) (bool, error) {
+	status, _, err := c.clickhouseClaimStatus(dataMonth, filename)
+	if err != nil {
+		return false, err
+	}
+	// Only an unclaimed file or a retryable FAILED one is claimable. SUCCESS
+	// (terminal) and live CLAIMED/IN_PROGRESS (stale ones already recovered)
+	// are refused.
+	if status != "" && status != FileStatusFailed {
+		return false, nil
+	}
+
+	_, err = c.db.Exec(
+		`INSERT INTO etl_processed_files (id, data_month, filename, status, run_id, owner)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		time.Now().UnixNano(), dataMonth, filename, FileStatusClaimed, runID, owner,
+	)
+	if err != nil {
+		return false, fmt.Errorf("failed recording file claim for %s: %w", filename, err)
+	}
+	return true, nil
+}
+
+// clickhouseTransition supersedes the current claim of (data_month, filename)
+// owned by runID with a row carrying the new status. ClickHouse has no
+// UPDATE, so a state transition is an append of a newer row (larger `id`);
+// ReplacingMergeTree(with FINAL reads) is how readers see the latest state.
+// Ownership is carried from the existing row so the persisted row stays
+// self-describing.
+func (c *ClickHouseDriver) clickhouseTransition(dataMonth, filename, runID, status string) error {
+	_, err := c.db.Exec(
+		`INSERT INTO etl_processed_files (id, data_month, filename, status, run_id, owner)
+		 SELECT ?, ?, ?, ?, run_id, owner
+		 FROM etl_processed_files FINAL
+		 WHERE data_month = ? AND filename = ? AND run_id = ? AND status <> 'SUCCESS'
+		 ORDER BY id DESC LIMIT 1`,
+		time.Now().UnixNano(), dataMonth, filename, status, dataMonth, filename, runID,
+	)
+	return err
+}
+
+func (c *ClickHouseDriver) MarkFileInProgress(dataMonth string, filename string, runID string) error {
+	return c.clickhouseTransition(dataMonth, filename, runID, FileStatusInProgress)
+}
+
+func (c *ClickHouseDriver) MarkFileSuccess(dataMonth string, filename string, runID string) error {
+	return c.clickhouseTransition(dataMonth, filename, runID, FileStatusSuccess)
+}
+
+func (c *ClickHouseDriver) MarkFileFailed(dataMonth string, filename string, runID string) error {
+	return c.clickhouseTransition(dataMonth, filename, runID, FileStatusFailed)
+}
+
+// RecoverInterruptedRuns deletes stale non-terminal claims by inserting a
+// tombstone-less approach: ClickHouse has no DELETE of individual logical
+// rows without lightweight deletes, so a CLAIMED/IN_PROGRESS row from a
+// dead run is superseded with a new PENDING-ish row. To keep the stats
+// query simple, such claims are transitioned to FAILED with a sentinel
+// owner (they will be retried by ClaimFile because FAILED is claimable).
+func (c *ClickHouseDriver) RecoverInterruptedRuns(currentRunID string, staleBefore time.Time) ([]InterruptedClaim, error) {
+	rows, err := c.db.Query(
+		`SELECT data_month, filename, run_id FROM etl_processed_files FINAL
+		 WHERE status IN (?, ?) AND run_id <> ?
+		   AND (claimed_at IS NULL OR claimed_at < ?)`,
+		FileStatusClaimed, FileStatusInProgress, currentRunID, staleBefore.UTC(),
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	type stale struct {
+		month, filename, runID string
+	}
+	var stales []stale
+	for rows.Next() {
+		var s stale
+		if err := rows.Scan(&s.month, &s.filename, &s.runID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		stales = append(stales, s)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	var released []InterruptedClaim
+	for _, s := range stales {
+		// Supersede the stale claim with a FAILED row (FAILED is the
+		// retryable terminal state ClaimFile accepts), so the file re-enters
+		// the pending set without ever being counted as processed.
+		if _, err := c.db.Exec(
+			`INSERT INTO etl_processed_files (id, data_month, filename, status, run_id, owner, claimed_at, finished_at)
+			 VALUES (?, ?, ?, ?, ?, '', now(), now())`,
+			time.Now().UnixNano(), s.month, s.filename, FileStatusFailed, s.runID,
+		); err != nil {
+			return released, err
+		}
+		released = append(released, InterruptedClaim{Filename: s.filename, RunID: s.runID})
+	}
+	return released, nil
+}
+
+func (c *ClickHouseDriver) HeartbeatFileClaims(runID string) error {
+	_, err := c.db.Exec(
+		`INSERT INTO etl_processed_files (id, data_month, filename, status, run_id, owner, claimed_at)
+		 SELECT ?, data_month, filename, status, run_id, owner, now()
+		 FROM etl_processed_files FINAL
+		 WHERE run_id = ? AND status IN (?, ?)`,
+		time.Now().UnixNano(), runID, FileStatusClaimed, FileStatusInProgress,
+	)
+	return err
+}
+
+func (c *ClickHouseDriver) LatestClaimMonth() (string, error) {
+	var month string
+	err := c.db.QueryRow("SELECT data_month FROM etl_processed_files FINAL ORDER BY data_month DESC LIMIT 1").Scan(&month)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return month, nil
+}
+
+func (c *ClickHouseDriver) CountProcessedFiles(dataMonth string) (int64, error) {
+	var count int64
+	err := c.db.QueryRow(
+		"SELECT count() FROM etl_processed_files FINAL WHERE data_month = ? AND status = 'SUCCESS'",
+		dataMonth,
+	).Scan(&count)
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func (c *ClickHouseDriver) GetClaimSummary(dataMonth string) (map[string]int64, error) {
+	rows, err := c.db.Query(
+		`SELECT status, count() FROM etl_processed_files FINAL WHERE data_month = ? GROUP BY status`,
+		dataMonth,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	summary := map[string]int64{}
+	for rows.Next() {
+		var status string
+		var n int64
+		if err := rows.Scan(&status, &n); err != nil {
+			return nil, err
+		}
+		summary[status] = n
+	}
+	return summary, rows.Err()
 }
 
 func (c *ClickHouseDriver) InsertBatch(table schema.TableSpec, rows [][]string) error {

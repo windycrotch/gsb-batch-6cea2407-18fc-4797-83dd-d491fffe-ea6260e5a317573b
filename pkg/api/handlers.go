@@ -71,6 +71,28 @@ func (h *APIHandler) cachedStats() (map[string]interface{}, error) {
 		return nil, err
 	}
 
+	// Surface the processed-file count and its terminal-state breakdown so
+	// the dashboard/API "arquivos_processados" number is demonstrably
+	// derived from the same SUCCESS rows that gate re-import — it can never
+	// report a file whose import actually failed or never finished. The
+	// competência is the most recent one with any claim row (so a mid-run/
+	// interrupted competência is reported correctly, before etl_metadata
+	// gets its success marker).
+	if latest, lErr := h.db.LatestClaimMonth(); lErr == nil && latest != "" {
+		if n, cErr := h.db.CountProcessedFiles(latest); cErr == nil {
+			stats["arquivos_processados"] = n
+			stats["competencia_arquivos"] = latest
+		}
+		if summary, sErr := h.db.GetClaimSummary(latest); sErr == nil {
+			stats["arquivos_estados"] = summary
+		}
+	} else if latest, _ := h.db.GetLatestProcessedMonth(); latest != "" {
+		if n, cErr := h.db.CountProcessedFiles(latest); cErr == nil {
+			stats["arquivos_processados"] = n
+			stats["competencia_arquivos"] = latest
+		}
+	}
+
 	h.statsCache = stats
 	h.statsCachedAt = time.Now()
 	return h.statsCache, nil

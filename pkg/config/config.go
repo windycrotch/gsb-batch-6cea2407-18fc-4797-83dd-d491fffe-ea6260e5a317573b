@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 )
@@ -31,6 +32,11 @@ type Config struct {
 	AutoCleanup     bool
 	CronSchedule    string
 	RunOnce         bool
+
+	// FileClaimStaleAfter bounds how long a file claim whose owning run has
+	// stopped heartbeating is treated as abandoned (and recovered/retried by
+	// the next run). Zero means "use the built-in default".
+	FileClaimStaleAfter time.Duration
 
 	// Redis is optional. Empty RedisAddr means "no Redis" — the app falls
 	// back to an in-process pipeline lock and skips API rate limiting
@@ -116,6 +122,8 @@ func LoadConfig() (*Config, error) {
 		CronSchedule:    getEnv("CRON_SCHEDULE", "0 3 * * *"),
 		RunOnce:         getEnvAsBool("RUN_ONCE", false),
 
+		FileClaimStaleAfter: getEnvAsDuration("FILE_CLAIM_STALE_AFTER", 0),
+
 		RedisAddr:          getEnv("REDIS_ADDR", ""),
 		RedisPassword:      getEnv("REDIS_PASSWORD", ""),
 		RedisDB:            getEnvAsInt("REDIS_DB", 0),
@@ -163,6 +171,18 @@ func getEnvAsBool(key string, fallback bool) bool {
 		return fallback
 	}
 	val, err := strconv.ParseBool(strVal)
+	if err != nil {
+		return fallback
+	}
+	return val
+}
+
+func getEnvAsDuration(key string, fallback time.Duration) time.Duration {
+	strVal := getEnv(key, "")
+	if strVal == "" {
+		return fallback
+	}
+	val, err := time.ParseDuration(strVal)
 	if err != nil {
 		return fallback
 	}
