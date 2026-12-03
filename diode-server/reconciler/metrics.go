@@ -33,6 +33,13 @@ var ReconcilerMetricDefinitions = map[string]otel.MetricDefinition{
 		Description: "Total number of duplicate ingestion logs requeued for re-plan due to possible NetBox state drift",
 		Attributes:  []string{},
 	},
+	"stream.message.outcome": {
+		Name:        "stream_message_outcome_total",
+		Type:        otel.Counter,
+		Unit:        otel.Dimensionless,
+		Description: "Total ingest stream delivery attempts classified by their ack/delete disposition: processed, partial (persisted with per-entity content errors), retryable (transient failure retained in the consumer PEL), permanent (non-recoverable poison entry acked and removed), cleanup_error (ack/delete housekeeping failure)",
+		Attributes:  []string{"outcome", "reason"},
+	},
 	"changeset.create": {
 		Name:        "change_set_create_total",
 		Type:        otel.Counter,
@@ -150,6 +157,19 @@ func (r *MetricRecorder) RecordIngestionLogRequeue(ctx context.Context) {
 	attrs := telemetry.GetAttributesFromContext(ctx, r.contextAttributeKeys...)
 
 	r.mr.RecordCounter(ctx, "ingestionlog.requeue", 1, attrs...)
+}
+
+// RecordStreamMessageOutcome records the classified disposition of one stream
+// delivery attempt. It is implemented on the concrete recorder and consumed
+// through the optional streamOutcomeRecorder interface so test doubles that
+// only implement the Metrics interface keep compiling and behaving.
+func (r *MetricRecorder) RecordStreamMessageOutcome(ctx context.Context, outcome, reason string) {
+	attrs := append([]attribute.KeyValue{
+		attribute.String("outcome", outcome),
+		attribute.String("reason", reason),
+	}, telemetry.GetAttributesFromContext(ctx, r.contextAttributeKeys...)...)
+
+	r.mr.RecordCounter(ctx, "stream.message.outcome", 1, attrs...)
 }
 
 // RecordChangeSetCreate records the creation of a change set
