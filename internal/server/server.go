@@ -983,8 +983,11 @@ func (s *Server) handleQueryStatus(w http.ResponseWriter, r *http.Request) {
 	queryID := parts[0]
 
 	// Queries run synchronously, so a query is finished by the time anyone
-	// asks. One we no longer hold (or never ran) reports SUCCESS, as before.
-	entry := queryStatusEntry{ID: queryID, Status: "SUCCESS"}
+	// asks. An ID the current epoch does not hold — never submitted, evicted
+	// by the capacity cap, or born before a reset — reports NO_DATA rather
+	// than SUCCESS, so monitoring can never claim an old/foreign statement
+	// completed. The response shape is unchanged; only the status differs.
+	entry := queryStatusEntry{ID: queryID, Status: statusNoData}
 	if stored, ok := s.results.get(queryID); ok {
 		entry = stored.status()
 	}
@@ -1268,8 +1271,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 // handleReset implements POST /_miniflake/reset. It wipes DuckDB user objects
 // and in-process subsystem state so CI can isolate runs without restarting
-// the process. GET and other methods return 405. The exclusive state lock is
-// taken by withStateLock before this handler runs.
+// the process. On success it also opens a new result epoch, so query IDs from
+// the previous cycle can no longer be fetched or reported as successful. A
+// failed reset changes nothing — no epoch switch, existing answers stay
+// fetchable. GET and other methods return 405. The exclusive state lock is
+// taken by withStateLock before this handler runs, which is what keeps a
+// query from registering across the boundary.
 func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		errorResponse(w, http.StatusMethodNotAllowed, "405", "method not allowed")
@@ -1281,13 +1288,18 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.orchestrator.Reset(r.Context()); err != nil {
+		// A failed reset must not open a new cycle: the epoch and every
+		// already-registered answer stay in place and remain fetchable.
 		errorResponse(w, http.StatusInternalServerError, "500", err.Error())
 		return
 	}
 	if s.sessionMgr != nil {
 		s.sessionMgr.Reset()
 	}
-	s.results.reset()
+	// The wipe succeeded, so start the next reset cycle and make every
+	// previous query ID unanswerable. Reaching this point is the only place
+	// the epoch advances; a failure above returns before it.
+	s.results.advanceEpoch()
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 

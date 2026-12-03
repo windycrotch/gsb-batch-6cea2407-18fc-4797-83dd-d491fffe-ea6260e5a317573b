@@ -9,10 +9,11 @@ import (
 )
 
 // maxStoredResults bounds how many finished query answers are kept for
-// GET /queries/{id}/result and /monitoring/queries/{id}. Older ones are
-// evicted first. Snowflake keeps results for 24 hours; an emulator only
-// needs to cover the "submit now, fetch shortly after" pattern of async
-// clients.
+// GET /queries/{id}/result and /monitoring/queries/{id}. Within one reset
+// cycle the oldest entries are evicted first; a reset starts a fresh cycle
+// and drops the whole table. Snowflake keeps results for 24 hours; an
+// emulator only needs to cover the "submit now, fetch shortly after" pattern
+// of async clients.
 const maxStoredResults = 1000
 
 type storedResult struct {
@@ -20,7 +21,19 @@ type storedResult struct {
 	sqlText   string
 	startTime int64
 	endTime   int64
+	// epoch is the reset cycle this answer was registered in. The store only
+	// serves entries whose epoch matches the current one, so an answer can
+	// never cross a reset boundary.
+	epoch uint64
 }
+
+// statusNoData is the monitoring status reported for a query ID the store
+// does not hold in the current epoch — one that was never submitted, was
+// evicted by the capacity cap, or belonged to an earlier reset cycle. Real
+// Snowflake uses NO_DATA for a finished statement whose result is no longer
+// available; gosnowflake maps it to a retryable "still running" class rather
+// than success, and it never looks like the statement completed.
+const statusNoData = "NO_DATA"
 
 // queryStatusEntry is one element of data.queries in a monitoring response,
 // the shape gosnowflake and snowflake-sdk decode.
@@ -59,18 +72,38 @@ func (r storedResult) status() queryStatusEntry {
 	return e
 }
 
-// resultStore is a bounded, insertion-ordered map of query ID to answer.
+// resultStore is a bounded, insertion-ordered map of query ID to answer whose
+// entries are scoped to a reset cycle ("epoch").
+//
+// A successful POST /_miniflake/reset calls advanceEpoch, which starts a new
+// epoch and drops every entry registered before it: a query ID from an old
+// epoch is then indistinguishable from one that never existed. Every entry is
+// tagged with the epoch that was current when it was registered, so an answer
+// produced after a reset can never land in — or be read out of — the old
+// cycle. The capacity cap still applies, but eviction only happens inside the
+// current epoch; an evicted ID fails the same way an unknown ID does.
 type resultStore struct {
 	mu    sync.Mutex
 	max   int
+	epoch uint64
 	order []string
 	byID  map[string]storedResult
 }
 
+// initialEpoch is the cycle number every store starts in. The first reset
+// moves it to 2, and it only ever increases.
+const initialEpoch uint64 = 1
+
 func newResultStore(max int) *resultStore {
-	return &resultStore{max: max, byID: make(map[string]storedResult)}
+	return &resultStore{
+		max:   max,
+		epoch: initialEpoch,
+		byID:  make(map[string]storedResult),
+	}
 }
 
+// put registers resp under queryID in the current epoch. If the cap is
+// exceeded the oldest entries of the current epoch are evicted first.
 func (s *resultStore) put(queryID string, resp snowflakeResponse) {
 	if s == nil || queryID == "" {
 		return
@@ -85,6 +118,7 @@ func (s *resultStore) put(queryID string, resp snowflakeResponse) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	r.epoch = s.epoch
 	if _, exists := s.byID[queryID]; !exists {
 		s.order = append(s.order, queryID)
 	}
@@ -95,6 +129,9 @@ func (s *resultStore) put(queryID string, resp snowflakeResponse) {
 	}
 }
 
+// get returns the answer registered under queryID in the current epoch. An
+// entry from an earlier epoch, or one that was evicted, reports ok == false,
+// exactly as if the ID had never been submitted.
 func (s *resultStore) get(queryID string) (storedResult, bool) {
 	if s == nil {
 		return storedResult{}, false
@@ -105,14 +142,28 @@ func (s *resultStore) get(queryID string) (storedResult, bool) {
 	return r, ok
 }
 
-func (s *resultStore) reset() {
+// advanceEpoch starts a new reset cycle: the epoch number increases and every
+// answer registered in the previous cycle is dropped. Entries placed into the
+// new cycle afterwards carry the new number, so reads of old query IDs can
+// never hit them. The server calls this only after a reset has fully
+// succeeded, so a failed wipe leaves the epoch and every answer untouched.
+func (s *resultStore) advanceEpoch() uint64 {
 	if s == nil {
-		return
+		return 0
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.epoch++
 	s.order = nil
 	s.byID = make(map[string]storedResult)
+	return s.epoch
+}
+
+// currentEpoch returns the cycle the store is accepting registrations in.
+func (s *resultStore) currentEpoch() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.epoch
 }
 
 // ---------------------------------------------------------------------------

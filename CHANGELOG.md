@@ -6,6 +6,21 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- **Query results are now scoped to a reset cycle.** Stored query answers
+  carry the epoch of the reset cycle they were registered in. A successful
+  `POST /_miniflake/reset` opens a new epoch and makes every prior query ID
+  indistinguishable from one that never existed: `GET /queries/{id}/result`
+  returns the same `000709` "Statement not found" response as an unknown ID,
+  and `GET /monitoring/queries/{id}` reports `NO_DATA` instead of a stale
+  `SUCCESS`. This stops a second CI batch from fetching an earlier batch's
+  answer or having an old query ID reported successful. Eviction still
+  respects the capacity cap but only within the current epoch, and an evicted
+  ID fails the same way an unknown one does. A failed reset no longer opens a
+  new cycle, so existing answers stay fetchable. The exclusive state lock
+  linearizes resets against in-flight queries, so an answer can never be
+  registered across the boundary.
+
 ## [0.2.1] - 2026-11-18
 
 ### Added

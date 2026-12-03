@@ -140,7 +140,7 @@ func TestResultStore_EvictsOldest(t *testing.T) {
 			t.Errorf("entry %s missing", id)
 		}
 	}
-	rs.reset()
+	rs.advanceEpoch()
 	if _, ok := rs.get("c"); ok {
 		t.Error("reset kept entries")
 	}
