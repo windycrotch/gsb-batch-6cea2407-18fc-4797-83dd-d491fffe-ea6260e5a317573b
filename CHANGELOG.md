@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Agent reinstall is now an observable credential switch instead of a silent
+  database replacement. A new `servers.credential_generation` value increments
+  inside the reinstall transaction, and every inbound Agent main connection,
+  Active/Passive terminal relay, and pending terminal session is bound to the
+  generation it authenticated under. After commit, all existing connections
+  and terminals for the server are closed in bounded time, an old identity can
+  no longer register a new main connection or claim a terminal, and browser
+  terminal attempts during the switch fail immediately with a
+  `reinstall_in_progress` 409 (or an explicit text frame if the switch starts
+  mid-upgrade) instead of hanging or attaching to a stale session.
+
+### Changed
+
+- Reinstall keeps full atomicity: the Agent record, enrollment token,
+  connection generation, and server row update commit together; on
+  transaction failure no connection is stopped, so the old Agent and
+  terminals stay usable. A per-server operation lock serializes reinstalls
+  within the Hub for the whole validate-transact-switch sequence: the loser
+  of a concurrent reinstall is rejected with a 409 `reinstall_conflict`
+  before any row is modified (with a defensive post-commit check as well),
+  so the credentials that take effect are always the ones the winner
+  returned.
+- A failed post-commit connection rebuild is logged and retried by the
+  reconciliation loop; a two-minute switch timeout reopens terminals so a
+  server whose new Agent never connects stays retryable rather than locked in
+  an intermediate state. Terminals reopen once a new-generation Agent
+  registers.
+
 ## v0.1.19 (2026-10-22)
 
 ### Security

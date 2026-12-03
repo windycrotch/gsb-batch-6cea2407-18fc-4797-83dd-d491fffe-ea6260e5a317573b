@@ -11,13 +11,18 @@ import (
 	"github.com/labstack/echo/v5"
 )
 
-func PassiveAuthWithLookup(lookup func(agentUID string) (int64, string, error)) echo.MiddlewareFunc {
+// PassiveAgentLookup resolves an authenticated Passive Agent identity to its
+// server, pinned public key, and the credential generation the identity was
+// created under.
+type PassiveAgentLookup func(agentUID string) (serverID int64, publicKey string, generation int64, err error)
+
+func PassiveAuthWithLookup(lookup PassiveAgentLookup) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return passiveAuthWithLookup(next, lookup)
 	}
 }
 
-func passiveAuthWithLookup(next echo.HandlerFunc, lookup func(agentUID string) (int64, string, error)) echo.HandlerFunc {
+func passiveAuthWithLookup(next echo.HandlerFunc, lookup PassiveAgentLookup) echo.HandlerFunc {
 	return func(c *echo.Context) error {
 		uid := c.Request().Header.Get("X-Agent-Id")
 		ts := c.Request().Header.Get("X-Agent-Timestamp")
@@ -35,7 +40,7 @@ func passiveAuthWithLookup(next echo.HandlerFunc, lookup func(agentUID string) (
 				Msg:  "Agent authentication is not configured",
 			})
 		}
-		serverId, publicKey, err := lookup(uid)
+		serverId, publicKey, generation, err := lookup(uid)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return c.JSON(400, _type.H{
@@ -63,6 +68,7 @@ func passiveAuthWithLookup(next echo.HandlerFunc, lookup func(agentUID string) (
 		}
 
 		c.Set("server_id", serverId)
+		c.Set("credential_generation", generation)
 
 		return next(c)
 	}

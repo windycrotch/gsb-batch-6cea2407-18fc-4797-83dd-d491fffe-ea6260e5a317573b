@@ -387,6 +387,7 @@ CACHE 1
   "weight" int4 NOT NULL DEFAULT 0,
   "category" int8 NOT NULL,
   "type" int2 NOT NULL,
+  "credential_generation" int8 NOT NULL DEFAULT 1,
   "updated_at" timestamp(6) NOT NULL DEFAULT now(),
   "created_at" timestamp(6) NOT NULL DEFAULT now()
 )

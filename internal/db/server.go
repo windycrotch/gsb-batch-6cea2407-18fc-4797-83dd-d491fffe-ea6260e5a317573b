@@ -213,6 +213,19 @@ func IsPassiveServerMonitoringEnabled(serverID int64) (bool, error) {
 	return enabled, err
 }
 
+// GetServerCredentialGeneration returns the credential generation a server's
+// current Agent records belong to. It increments on every reinstall, letting
+// inbound connections prove which identity generation they authenticated
+// against.
+func GetServerCredentialGeneration(serverID int64) (int64, error) {
+	var generation int64
+	err := Db.QueryRow(
+		"SELECT credential_generation FROM servers WHERE id = $1",
+		serverID,
+	).Scan(&generation)
+	return generation, err
+}
+
 // GetServerTeamId returns the team that owns the server.
 func GetServerTeamId(ctx context.Context, serverID int64) (int64, error) {
 	var teamID int64

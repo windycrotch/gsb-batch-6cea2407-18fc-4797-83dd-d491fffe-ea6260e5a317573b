@@ -5,6 +5,7 @@ import (
 	"errors"
 	"mosona-manager/internal/access"
 	"mosona-manager/internal/connect/active"
+	switchstate "mosona-manager/internal/connect/switch"
 	"mosona-manager/internal/db"
 	"mosona-manager/internal/influx"
 	"mosona-manager/pkg/httporigin"
@@ -22,6 +23,11 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
+// reinstallInProgressMessage is sent as a plain text frame before the
+// websocket is closed, so the browser shows an explicit failure instead of
+// silently hanging or reconnecting into a half-switched server.
+const reinstallInProgressMessage = "The Agent on this server is being reinstalled. Existing sessions were closed and a new terminal can be opened after the new Agent registers. Please retry shortly.\n"
+
 func ws(c *echo.Context) error {
 	tid, _ := c.Get("tid").(int64)
 	uid, _ := c.Get("uid").(int64)
@@ -31,6 +37,15 @@ func ws(c *echo.Context) error {
 	serverAuth, err := db.GetTerminalInfo(tid, serverId)
 	if err != nil {
 		return err
+	}
+
+	// Fail fast while a credential switch is in progress: the old Agent's
+	// sessions have been evicted and the new Agent has not registered yet.
+	if switchstate.IsSwitching(serverId) {
+		return c.JSON(http.StatusConflict, map[string]string{
+			"code": "reinstall_in_progress",
+			"msg":  "An Agent reinstall is in progress; terminals are unavailable until the new Agent registers.",
+		})
 	}
 
 	// Log action
@@ -63,6 +78,13 @@ func ws(c *echo.Context) error {
 		)
 		cancel()
 	}()
+	// A reinstall committed between the pre-upgrade check and the upgrade
+	// closes the gate here as well: tell the browser instead of proxying into
+	// a dying session.
+	if switchstate.IsSwitching(serverId) {
+		_ = wsConn.WriteMessage(websocket.TextMessage, []byte(reinstallInProgressMessage))
+		return wsConn.Close()
+	}
 
 	if tid == 0 {
 		_ = wsConn.WriteMessage(websocket.TextMessage, []byte("Invalid team ID.\n"))

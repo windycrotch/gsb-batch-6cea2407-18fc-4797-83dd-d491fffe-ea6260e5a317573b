@@ -21,8 +21,8 @@ func TestUpdateDownloadRouteRejectsWithoutAuth(t *testing.T) {
 	g := e.Group("/api/agent")
 	g.GET("/update/download", func(c *echo.Context) error {
 		return c.NoContent(http.StatusOK)
-	}, PassiveAuthWithLookup(func(string) (int64, string, error) {
-		return 1, "", nil
+	}, PassiveAuthWithLookup(func(string) (int64, string, int64, error) {
+		return 1, "", 1, nil
 	}))
 
 	req := httptest.NewRequest(http.MethodGet, "/api/agent/update/download?os=linux&arch=amd64", nil)
@@ -56,8 +56,8 @@ func TestUpdateDownloadRouteAllowsValidAuth(t *testing.T) {
 		handlerHit = true
 		return c.NoContent(http.StatusOK)
 	}, func(next echo.HandlerFunc) echo.HandlerFunc {
-		return passiveAuthWithLookup(next, func(uid string) (int64, string, error) {
-			return 7, string(pubPEM), nil
+		return passiveAuthWithLookup(next, func(uid string) (int64, string, int64, error) {
+			return 7, string(pubPEM), 1, nil
 		})
 	})
 

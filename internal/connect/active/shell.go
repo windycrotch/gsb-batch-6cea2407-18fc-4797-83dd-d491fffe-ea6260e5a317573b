@@ -98,6 +98,11 @@ func ConnectShell(ctx context.Context, serverId int64, wsConn *websocket.Conn) e
 			_ = wsConn.Close()
 		})
 	}
+	// Register the live relay so a reinstall evicts it through the
+	// connection lifecycle even though it is independent of the monitor
+	// connection.
+	_, untrackShell := TrackShell(serverId, cleanup)
+	defer untrackShell()
 	wsutil.StartPing(ctx, wsConn, &wsWriteMu, "active terminal browser websocket ping")
 	if !useLegacy {
 		go func() {

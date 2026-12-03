@@ -8,6 +8,7 @@ import (
 	"mosona-manager/internal/_type"
 	"mosona-manager/internal/config"
 	"mosona-manager/internal/connect/conn"
+	switchstate "mosona-manager/internal/connect/switch"
 	"mosona-manager/internal/db"
 	"mosona-manager/internal/influx"
 	"mosona-manager/internal/utils"
@@ -24,6 +25,7 @@ var (
 	reinstallLogAdd          = influx.LogAdd
 	reinstallStopServer      = conn.StopServer
 	reinstallReconcileServer = conn.ReconcileServer
+	reinstallBeginSwitch     = switchstate.BeginSwitch
 )
 
 func reinstall(c *echo.Context) error {
@@ -49,6 +51,20 @@ func reinstall(c *echo.Context) error {
 		return c.JSON(400, _type.H{
 			Code: "invalid_agent_address",
 			Msg:  "Active Agent address and port are required",
+		})
+	}
+
+	// Serialize reinstalls of one server for the whole validate-transact-switch
+	// sequence. Combined with the switch gate below this rejects a concurrent
+	// reinstall before it modifies any row, so a 409 never leaves the database
+	// ahead of an in-memory conflict and the returned credentials always match
+	// the ones that actually took effect.
+	unlockOperation := switchstate.LockOperation(id)
+	defer unlockOperation()
+	if switchstate.IsSwitching(id) {
+		return c.JSON(409, _type.H{
+			Code: "reinstall_conflict",
+			Msg:  "Another reinstall for this server is still switching connections; retry after it completes",
 		})
 	}
 
@@ -80,10 +96,20 @@ func reinstall(c *echo.Context) error {
 			Msg:  "Reinstall mode must match the server Agent type",
 		})
 	}
+	// The credential generation is part of the same atomic write as the
+	// Agent record and enrollment token: either the whole switch commits or
+	// the running connections keep their existing generation untouched.
 	if _, err = tx.ExecContext(ctx,
-		"UPDATE servers SET type = $1, updated_at = now() WHERE id = $2 AND team_id = $3",
+		"UPDATE servers SET type = $1, credential_generation = credential_generation + 1, updated_at = now() WHERE id = $2 AND team_id = $3",
 		mode, id, tid,
 	); err != nil {
+		return utils.ErrorHandler(c, err, "Database error")
+	}
+	var newGeneration int64
+	if err = tx.QueryRowContext(ctx,
+		"SELECT credential_generation FROM servers WHERE id = $1",
+		id,
+	).Scan(&newGeneration); err != nil {
 		return utils.ErrorHandler(c, err, "Database error")
 	}
 
@@ -119,10 +145,11 @@ func reinstall(c *echo.Context) error {
 		}
 
 		response = _type.Map{
-			"host":       address,
-			"port":       port,
-			"agent_uid":  agentUUID.String(),
-			"public_key": base64.StdEncoding.EncodeToString([]byte(publicKey)),
+			"host":                  address,
+			"port":                  port,
+			"agent_uid":             agentUUID.String(),
+			"public_key":            base64.StdEncoding.EncodeToString([]byte(publicKey)),
+			"credential_generation": newGeneration,
 		}
 	case 2:
 		if _, err = tx.ExecContext(ctx, "DELETE FROM agents WHERE server_id = $1", id); err != nil {
@@ -146,8 +173,9 @@ func reinstall(c *echo.Context) error {
 			return utils.ErrorHandler(c, err, "Database error")
 		}
 		response = _type.Map{
-			"hub":          dynamicConf.Domain,
-			"enroll_token": enrollToken,
+			"hub":                   dynamicConf.Domain,
+			"enroll_token":          enrollToken,
+			"credential_generation": newGeneration,
 		}
 	}
 
@@ -155,10 +183,31 @@ func reinstall(c *echo.Context) error {
 		return utils.ErrorHandler(c, err, "Database error")
 	}
 
+	// The database now only knows the new credentials. Open the in-memory
+	// switch before touching any connection so an old Agent reconnecting in
+	// the eviction window is rejected by generation instead of slipping back
+	// in. A concurrent reinstall that already owns the switch gets a conflict;
+	// its committed credentials remain authoritative and this response must
+	// not pretend otherwise.
+	switchErr := reinstallBeginSwitch(id, newGeneration)
+	if switchErr != nil {
+		if errors.Is(switchErr, switchstate.ErrSwitchInProgress) {
+			return c.JSON(409, _type.H{
+				Code: "reinstall_conflict",
+				Msg:  "Another reinstall for this server is still switching connections; retry after it completes",
+			})
+		}
+		return utils.ErrorHandler(c, switchErr, "Credential switch error")
+	}
+
 	// Connection shutdown can wait for transport goroutines, so keep it outside
-	// the database transaction.
+	// the database transaction. This stops the old Agent main connection, the
+	// outbound monitor worker, and every pending terminal session together.
 	reinstallStopServer(id)
 	if reconcileErr := reinstallReconcileServer(id); reconcileErr != nil {
+		// A failed rebuild is recorded but not fatal: the reconcile retry loop
+		// keeps attempting, and the switch timeout reopens terminals so the
+		// server never stays permanently locked in the intermediate state.
 		fmt.Println("Failed to reconcile server connection:", reconcileErr)
 	}
 

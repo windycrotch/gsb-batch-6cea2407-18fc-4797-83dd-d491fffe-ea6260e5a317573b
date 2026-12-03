@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	switchstate "mosona-manager/internal/connect/switch"
 	"mosona-manager/internal/runtime"
 	"mosona-manager/pkg/identity"
 	secureWS "mosona-manager/pkg/securews"
@@ -67,6 +68,10 @@ func (a *auth) connectAgent(ctx context.Context, path string, allowTOFU bool) (*
 		_ = client.Close()
 		return nil, nil, err
 	}
+	// A mutually authenticated v2 handshake proves the freshly installed Agent
+	// holds the new credentials, so any reinstall switch for this server can be
+	// completed and terminals may reopen. No-op when no switch is active.
+	switchstate.CompleteSwitch(a.serverID)
 	return client, sc, nil
 }
 

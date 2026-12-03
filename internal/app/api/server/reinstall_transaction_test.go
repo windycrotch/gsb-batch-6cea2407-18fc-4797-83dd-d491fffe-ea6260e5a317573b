@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -35,8 +36,10 @@ func setupReinstallTest(t *testing.T) sqlmock.Sqlmock {
 	encrypt.Key = bytes.Repeat([]byte{0x42}, 32)
 	oldStopServer := reinstallStopServer
 	oldReconcileServer := reinstallReconcileServer
+	oldBeginSwitch := reinstallBeginSwitch
 	reinstallStopServer = func(int64) {}
 	reinstallReconcileServer = func(int64) error { return nil }
+	reinstallBeginSwitch = func(int64, int64) error { return nil }
 	oldDynamicConf := config.ReadDynamicConf()
 	nextDynamicConf := oldDynamicConf
 	nextDynamicConf.Token = "test-token-salt"
@@ -48,6 +51,7 @@ func setupReinstallTest(t *testing.T) sqlmock.Sqlmock {
 		encrypt.Key = oldEncryptionKey
 		reinstallStopServer = oldStopServer
 		reinstallReconcileServer = oldReconcileServer
+		reinstallBeginSwitch = oldBeginSwitch
 		_ = database.Close()
 		if err := mock.ExpectationsWereMet(); err != nil {
 			t.Errorf("unmet SQL expectations: %v", err)
@@ -150,9 +154,12 @@ func TestReinstallActiveReplacesAgentStateAtomically(t *testing.T) {
 	auditCalls := captureReinstallAuditCalls(t)
 	stopCalls, reconcileCalls := captureReinstallLifecycleCalls(t, mock)
 	expectLockedServerType(mock, 1)
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE servers SET type = $1, updated_at = now() WHERE id = $2 AND team_id = $3")).
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE servers SET type = $1, credential_generation = credential_generation + 1, updated_at = now() WHERE id = $2 AND team_id = $3")).
 		WithArgs(1, int64(91), int64(7)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT credential_generation FROM servers WHERE id = $1")).
+		WithArgs(int64(91)).
+		WillReturnRows(sqlmock.NewRows([]string{"credential_generation"}).AddRow(2))
 	mock.ExpectExec(regexp.QuoteMeta("DELETE FROM enroll_tokens WHERE server_id = $1")).
 		WithArgs(int64(91)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -176,6 +183,9 @@ func TestReinstallActiveReplacesAgentStateAtomically(t *testing.T) {
 	if data["host"] != "agent.example.com" || data["public_key"] == "" {
 		t.Fatalf("unexpected response data: %#v", data)
 	}
+	if data["credential_generation"] != "2" {
+		t.Fatalf("credential_generation = %q, want 2", data["credential_generation"])
+	}
 	if *auditCalls != 1 {
 		t.Fatalf("audit calls = %d, want 1", *auditCalls)
 	}
@@ -188,9 +198,12 @@ func TestReinstallPassiveReplacesAgentStateAtomically(t *testing.T) {
 	mock := setupReinstallTest(t)
 	auditCalls := captureReinstallAuditCalls(t)
 	expectLockedServerType(mock, 2)
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE servers SET type = $1, updated_at = now() WHERE id = $2 AND team_id = $3")).
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE servers SET type = $1, credential_generation = credential_generation + 1, updated_at = now() WHERE id = $2 AND team_id = $3")).
 		WithArgs(2, int64(91), int64(7)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT credential_generation FROM servers WHERE id = $1")).
+		WithArgs(int64(91)).
+		WillReturnRows(sqlmock.NewRows([]string{"credential_generation"}).AddRow(3))
 	mock.ExpectExec(regexp.QuoteMeta("DELETE FROM agents WHERE server_id = $1")).
 		WithArgs(int64(91)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -229,9 +242,12 @@ func TestReinstallActiveInsertFailureRollsBackWithoutStoppingConnections(t *test
 	mock := setupReinstallTest(t)
 	stopCalls, reconcileCalls := captureReinstallLifecycleCalls(t, mock)
 	expectLockedServerType(mock, 1)
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE servers SET type = $1, updated_at = now() WHERE id = $2 AND team_id = $3")).
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE servers SET type = $1, credential_generation = credential_generation + 1, updated_at = now() WHERE id = $2 AND team_id = $3")).
 		WithArgs(1, int64(91), int64(7)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT credential_generation FROM servers WHERE id = $1")).
+		WithArgs(int64(91)).
+		WillReturnRows(sqlmock.NewRows([]string{"credential_generation"}).AddRow(2))
 	mock.ExpectExec(regexp.QuoteMeta("DELETE FROM enroll_tokens WHERE server_id = $1")).
 		WithArgs(int64(91)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -260,9 +276,12 @@ func TestReinstallCommitFailureDoesNotStopConnections(t *testing.T) {
 	mock := setupReinstallTest(t)
 	stopCalls, reconcileCalls := captureReinstallLifecycleCalls(t, mock)
 	expectLockedServerType(mock, 2)
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE servers SET type = $1, updated_at = now() WHERE id = $2 AND team_id = $3")).
+	mock.ExpectExec(regexp.QuoteMeta("UPDATE servers SET type = $1, credential_generation = credential_generation + 1, updated_at = now() WHERE id = $2 AND team_id = $3")).
 		WithArgs(2, int64(91), int64(7)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT credential_generation FROM servers WHERE id = $1")).
+		WithArgs(int64(91)).
+		WillReturnRows(sqlmock.NewRows([]string{"credential_generation"}).AddRow(4))
 	mock.ExpectExec(regexp.QuoteMeta("DELETE FROM agents WHERE server_id = $1")).
 		WithArgs(int64(91)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -303,6 +322,7 @@ func captureReinstallLifecycleCalls(t *testing.T, mock sqlmock.Sqlmock) (*int, *
 	reconcileCalls := 0
 	oldStopServer := reinstallStopServer
 	oldReconcileServer := reinstallReconcileServer
+	oldBeginSwitch := reinstallBeginSwitch
 	reinstallStopServer = func(int64) {
 		if err := mock.ExpectationsWereMet(); err != nil {
 			t.Errorf("connection stopped before transaction completed: %v", err)
@@ -313,9 +333,11 @@ func captureReinstallLifecycleCalls(t *testing.T, mock sqlmock.Sqlmock) (*int, *
 		reconcileCalls++
 		return nil
 	}
+	reinstallBeginSwitch = func(int64, int64) error { return nil }
 	t.Cleanup(func() {
 		reinstallStopServer = oldStopServer
 		reinstallReconcileServer = oldReconcileServer
+		reinstallBeginSwitch = oldBeginSwitch
 	})
 	return &stopCalls, &reconcileCalls
 }
@@ -330,8 +352,11 @@ func responseData(t *testing.T, body []byte) map[string]string {
 	}
 	data := make(map[string]string, len(response.Data))
 	for key, value := range response.Data {
-		if stringValue, ok := value.(string); ok {
-			data[key] = stringValue
+		switch v := value.(type) {
+		case string:
+			data[key] = v
+		case float64:
+			data[key] = strconv.FormatInt(int64(v), 10)
 		}
 	}
 	return data

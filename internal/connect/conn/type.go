@@ -12,7 +12,6 @@ var (
 	lifecycleLocks   [64]sync.Mutex
 	connectPool      = make(map[int64]*ServerEntry)
 	reconcileRetries = make(map[int64]*reconcileRetry)
-	inboundStop      func(int64)
 	retryTimer       = time.After
 )
 

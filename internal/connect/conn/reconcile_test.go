@@ -33,9 +33,10 @@ func setupReconcileTest(t *testing.T) sqlmock.Sqlmock {
 	lock.Lock()
 	retryMu.Lock()
 	mu.Lock()
+	stopMu.Lock()
 	oldPool := connectPool
 	oldRetries := reconcileRetries
-	oldInboundStop := inboundStop
+	oldInboundStops := inboundStops
 	oldRetryTimer := retryTimer
 	oldConnectActiveAgent := connectActiveAgent
 	oldActiveConnectionRetryTimer := activeConnectionRetryTimer
@@ -46,7 +47,8 @@ func setupReconcileTest(t *testing.T) sqlmock.Sqlmock {
 	connectActiveAgent = active.Connect
 	activeConnectionRetryTimer = time.After
 	logLegacyAgentUpgradeRequired = oldLogLegacyAgentUpgradeRequired
-	inboundStop = nil
+	inboundStops = nil
+	stopMu.Unlock()
 	mu.Unlock()
 	retryMu.Unlock()
 	lock.Unlock()
@@ -80,13 +82,15 @@ func setupReconcileTest(t *testing.T) sqlmock.Sqlmock {
 		lock.Lock()
 		retryMu.Lock()
 		mu.Lock()
+		stopMu.Lock()
 		connectPool = oldPool
 		reconcileRetries = oldRetries
-		inboundStop = oldInboundStop
+		inboundStops = oldInboundStops
 		retryTimer = oldRetryTimer
 		connectActiveAgent = oldConnectActiveAgent
 		activeConnectionRetryTimer = oldActiveConnectionRetryTimer
 		logLegacyAgentUpgradeRequired = oldLogLegacyAgentUpgradeRequired
+		stopMu.Unlock()
 		mu.Unlock()
 		retryMu.Unlock()
 		lock.Unlock()

@@ -1,9 +1,20 @@
 package conn
 
+import "sync"
+
+var (
+	stopMu       sync.Mutex
+	inboundStops []func(int64)
+)
+
+// RegisterInboundStopper adds a function invoked when a server's inbound
+// connections must be torn down. Multiple subsystems (the Agent main
+// connection registry and Active terminal relays) register independent
+// stoppers; all run on every stop.
 func RegisterInboundStopper(stop func(int64)) {
-	mu.Lock()
-	inboundStop = stop
-	mu.Unlock()
+	stopMu.Lock()
+	inboundStops = append(inboundStops, stop)
+	stopMu.Unlock()
 }
 
 func StopServer(serverId int64) {
@@ -44,10 +55,10 @@ func finishOutboundServer(serverID int64, entry *ServerEntry) {
 }
 
 func stopInboundServer(serverId int64) {
-	mu.Lock()
-	stopInbound := inboundStop
-	mu.Unlock()
-	if stopInbound != nil {
-		stopInbound(serverId)
+	stopMu.Lock()
+	stoppers := append([]func(int64){}, inboundStops...)
+	stopMu.Unlock()
+	for _, stop := range stoppers {
+		stop(serverId)
 	}
 }

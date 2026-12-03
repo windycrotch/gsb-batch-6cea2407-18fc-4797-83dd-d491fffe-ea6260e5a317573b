@@ -1,12 +1,15 @@
 package agent
 
 import (
+	"errors"
 	"log"
 	"mosona-manager/internal/app/agent/connection"
+	switchstate "mosona-manager/internal/connect/switch"
 	"mosona-manager/pkg/httporigin"
 	"mosona-manager/pkg/wsutil"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/labstack/echo/v5"
@@ -18,6 +21,7 @@ func terminal(c *echo.Context) error {
 		sessionID = c.Param("session_id")
 	}
 	serverID := c.Get("server_id").(int64)
+	generation, _ := c.Get("credential_generation").(int64)
 
 	upgrader := websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool {
@@ -29,6 +33,23 @@ func terminal(c *echo.Context) error {
 	if err != nil {
 		log.Println("upgrade:", err)
 		return err
+	}
+
+	// Reject Agents holding credentials from before an in-progress reinstall
+	// before they can claim a terminal session, and reject any Agent terminal
+	// dial while the credential switch is still open.
+	if err := switchstate.AdmitTerminal(serverID, generation); err != nil {
+		reason := "agent terminal rejected: credentials superseded by reinstall"
+		if errors.Is(err, switchstate.ErrSwitchInProgress) {
+			reason = "agent terminal rejected: reinstall in progress"
+		}
+		_ = ws.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.ClosePolicyViolation, reason),
+			time.Now().Add(time.Second),
+		)
+		_ = ws.Close()
+		return nil
 	}
 
 	userConn, finish, ok := connection.UserTake(sessionID, serverID)
@@ -53,6 +74,11 @@ func terminal(c *echo.Context) error {
 			finish()
 		})
 	}
+	// Track the established relay so a reinstall can tear it down even after
+	// the Agent claimed the session (the pending-session registry no longer
+	// holds it at that point).
+	_, untrack := connection.TrackActiveTerminal(serverID, cleanup)
+	defer untrack()
 	wsutil.StartPing(c.Request().Context(), ws, &wsWriteMu, "passive terminal agent websocket ping")
 	wsutil.StartPing(c.Request().Context(), userConn, &userWriteMu, "passive terminal browser websocket ping")
 

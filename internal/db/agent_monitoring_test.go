@@ -8,42 +8,42 @@ import (
 
 func TestGetPassiveMonitoringAgentPublicKeyRequiresMonitoring(t *testing.T) {
 	mock := setUserConfigMockDB(t)
-	mock.ExpectQuery(`SELECT server_id, public_key FROM agents a JOIN servers s ON a.server_id = s.id WHERE s.type = 2 AND agent_uid = \$1 AND s.allow_monitor = true`).
+	mock.ExpectQuery(`SELECT a.server_id, a.public_key, s.credential_generation FROM agents a JOIN servers s ON a.server_id = s.id WHERE s.type = 2 AND agent_uid = \$1 AND s.allow_monitor = true`).
 		WithArgs("agent-uid").
-		WillReturnRows(sqlmock.NewRows([]string{"server_id", "public_key"}).AddRow(91, "public-key"))
+		WillReturnRows(sqlmock.NewRows([]string{"server_id", "public_key", "credential_generation"}).AddRow(91, "public-key", 5))
 
-	serverID, publicKey, err := GetPassiveMonitoringAgentPublicKey("agent-uid")
+	serverID, publicKey, generation, err := GetPassiveMonitoringAgentPublicKey("agent-uid")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if serverID != 91 || publicKey != "public-key" {
-		t.Fatalf("lookup = (%d, %q), want (91, public-key)", serverID, publicKey)
+	if serverID != 91 || publicKey != "public-key" || generation != 5 {
+		t.Fatalf("lookup = (%d, %q, %d), want (91, public-key, 5)", serverID, publicKey, generation)
 	}
 }
 
 func TestGetPassiveAgentPublicKeyKeepsNonMonitoringRoutesAvailable(t *testing.T) {
 	mock := setUserConfigMockDB(t)
-	mock.ExpectQuery(`SELECT server_id, public_key FROM agents a JOIN servers s ON a.server_id = s.id WHERE s.type = 2 AND agent_uid = \$1$`).
+	mock.ExpectQuery(`SELECT a.server_id, a.public_key, s.credential_generation FROM agents a JOIN servers s ON a.server_id = s.id WHERE s.type = 2 AND agent_uid = \$1$`).
 		WithArgs("agent-uid").
-		WillReturnRows(sqlmock.NewRows([]string{"server_id", "public_key"}).AddRow(91, "public-key"))
+		WillReturnRows(sqlmock.NewRows([]string{"server_id", "public_key", "credential_generation"}).AddRow(91, "public-key", 1))
 
-	if _, _, err := GetPassiveAgentPublicKey("agent-uid"); err != nil {
+	if _, _, _, err := GetPassiveAgentPublicKey("agent-uid"); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestGetPassiveTerminalAgentPublicKeyRequiresTerminalAndInstalledAgent(t *testing.T) {
 	mock := setUserConfigMockDB(t)
-	mock.ExpectQuery(`SELECT server_id, public_key FROM agents a JOIN servers s ON a.server_id = s.id WHERE s.type = 2 AND agent_uid = \$1 AND s.allow_terminal = true AND a.status = 1`).
+	mock.ExpectQuery(`SELECT a.server_id, a.public_key, s.credential_generation FROM agents a JOIN servers s ON a.server_id = s.id WHERE s.type = 2 AND agent_uid = \$1 AND s.allow_terminal = true AND a.status = 1`).
 		WithArgs("agent-uid").
-		WillReturnRows(sqlmock.NewRows([]string{"server_id", "public_key"}).AddRow(91, "public-key"))
+		WillReturnRows(sqlmock.NewRows([]string{"server_id", "public_key", "credential_generation"}).AddRow(91, "public-key", 9))
 
-	serverID, publicKey, err := GetPassiveTerminalAgentPublicKey("agent-uid")
+	serverID, publicKey, generation, err := GetPassiveTerminalAgentPublicKey("agent-uid")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if serverID != 91 || publicKey != "public-key" {
-		t.Fatalf("lookup = (%d, %q), want (91, public-key)", serverID, publicKey)
+	if serverID != 91 || publicKey != "public-key" || generation != 9 {
+		t.Fatalf("lookup = (%d, %q, %d), want (91, public-key, 9)", serverID, publicKey, generation)
 	}
 }
 

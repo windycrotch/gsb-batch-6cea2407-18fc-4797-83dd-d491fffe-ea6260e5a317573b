@@ -19,8 +19,8 @@ import (
 func TestPassiveAuthRejectsMissingHeaders(t *testing.T) {
 	e := echo.New()
 	var reached bool
-	h := PassiveAuthWithLookup(func(string) (int64, string, error) {
-		return 1, "", nil
+	h := PassiveAuthWithLookup(func(string) (int64, string, int64, error) {
+		return 1, "", 1, nil
 	})(func(c *echo.Context) error {
 		reached = true
 		return c.NoContent(http.StatusOK)
@@ -70,12 +70,15 @@ func TestPassiveAuthAcceptsValidSignature(t *testing.T) {
 		if c.Get("server_id") != int64(42) {
 			t.Fatalf("server_id %v", c.Get("server_id"))
 		}
+		if c.Get("credential_generation") != int64(7) {
+			t.Fatalf("credential_generation %v", c.Get("credential_generation"))
+		}
 		return c.NoContent(http.StatusOK)
-	}, func(uid string) (int64, string, error) {
+	}, func(uid string) (int64, string, int64, error) {
 		if uid != agentID {
 			t.Fatalf("uid %q", uid)
 		}
-		return 42, string(pubPEM), nil
+		return 42, string(pubPEM), 7, nil
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/agent/update/download?os=linux&arch=amd64", nil)

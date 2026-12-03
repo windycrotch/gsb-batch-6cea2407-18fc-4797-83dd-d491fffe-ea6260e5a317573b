@@ -68,6 +68,7 @@ func agentDisksToServerDisks(agentDisks []agentTypes.DiskInfo) []_type.DiskInfo 
 
 func passiveWS(c *echo.Context) error {
 	serverId := c.Get("server_id").(int64)
+	generation, _ := c.Get("credential_generation").(int64)
 
 	upgrader := websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool {
@@ -80,7 +81,19 @@ func passiveWS(c *echo.Context) error {
 		log.Println("upgrade:", err)
 		return err
 	}
-	mainConn := connection.MainSet(serverId, ws)
+	mainConn, err := connection.MainSetGeneration(serverId, generation, ws)
+	if err != nil {
+		// The Agent authenticated against credentials that a reinstall has
+		// superseded: close it with an explicit policy frame and never let it
+		// register as the server's main connection.
+		_ = ws.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "agent credentials superseded by reinstall"),
+			time.Now().Add(time.Second),
+		)
+		_ = ws.Close()
+		return nil
+	}
 	defer func() {
 		connection.MainRemove(serverId, mainConn)
 		mainConn.Close()
