@@ -127,7 +127,52 @@ wormhole uninstall                      # Remove wormhole from system
 wormhole uninstall --purge              # Also remove config (~/.wormhole/)
 wormhole update                         # Update to the latest version
 wormhole version                        # Print version
+
+wormhole server                         # Run the peer-mesh server (see below)
 ```
+
+## Peer-mesh server
+
+`wormhole server` runs the server side of the Kubernetes peer mesh. A server and
+one or more clients are connected by WireGuard tunnels; the server accepts a
+client's pairing request, assigns it a tunnel IP, and then exchanges the list of
+exposed applications with it every few seconds. Applications exposed by a peer
+are published locally with NGINX configuration and a Kubernetes Service.
+
+```bash
+wormhole server \
+  --name server \
+  --listen 0.0.0.0:8082 \
+  --basic-auth-username admin \
+  --basic-auth-password secret
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--name` | `server` | Name announced to pairing clients |
+| `--internal-ip` | `192.168.11.1` | Server's internal (VPN) IP |
+| `--wireguard-config` | `/etc/wireguard/wg0.conf` | WireGuard configuration written and reloaded |
+| `--peer-storage` | `/storage/peers.json` | Persisted peer records |
+| `--nginx-confd` | `/storage/nginx` | Generated NGINX configuration |
+| `--services-dir` | `/storage/services` | Generated Kubernetes Service manifests |
+| `--basic-auth-username` / `--basic-auth-password` | env `BASIC_AUTH_*` | Required for peer deletion |
+
+Endpoints:
+
+- `POST /pairing` — a client pairs, receives a tunnel IP and its current session.
+- `POST /sync` — a peer sends its exposed application list. The request must
+  carry the peer's current session and the peer must still exist; otherwise it
+  is rejected (HTTP 404) and the published applications do not change.
+- `GET /api/peers/v1` — list the stored peers and their metadata.
+- `DELETE /api/peers/v1/{name}` — remove a peer. Requires basic auth. The
+  peer's applications, WireGuard entry, metadata and persisted record are all
+  removed together; if any step fails the deletion is rolled back and the peer
+  keeps syncing. Deleting an unknown peer returns HTTP 404 rather than success.
+
+Deletion and every pairing/sync run under one lock, so a sync request that was
+already in flight cannot republish the apps of a removed peer. Re-pairing a
+peer under the same name starts a new session: the previous session's apps are
+withdrawn and late syncs carrying the old session are rejected.
 
 ## How it works
 
@@ -166,7 +211,8 @@ wormhole/
 ├── internal/
 │   ├── client/            # Tunnel client (connect, forward, display)
 │   ├── transport/         # WebSocket transport layer
-│   └── inspect/           # Traffic inspector (recorder, server, replay, HAR)
+│   ├── inspect/           # Traffic inspector (recorder, server, replay, HAR)
+│   └── mesh/              # Peer-mesh server (pairing, sync, NGINX, WireGuard)
 ├── edge/                  # Cloudflare Worker + Durable Object relay
 │   ├── src/
 │   │   ├── index.ts       # Worker router + auth
