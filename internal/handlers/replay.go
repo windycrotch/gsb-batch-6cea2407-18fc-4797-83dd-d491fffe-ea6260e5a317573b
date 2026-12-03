@@ -15,6 +15,11 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
+// replayClaimTTL bounds how long a replay claim may be held before another
+// request can take it over. This only recovers claims left behind by a
+// crashed handler; a live replay finishes well within this window.
+const replayClaimTTL = 30 * time.Second
+
 // replay godoc
 // @Summary      Replay a failed event
 // @Description  Requeues the failed child deliveries for a failed event. Successful deliveries are untouched. Preserves attempt history across replay cycles.
@@ -77,9 +82,21 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	now := time.Now().UTC()
+	claimToken := bson.NewObjectID().Hex()
 
 	// Step 1: atomically claim the replay operation.
+	//
 	// The tenant filter prevents another tenant from claiming this event.
+	// The claim is fenced by a unique token so that only its owner can
+	// release it or commit the replay cycle. A claim held by another
+	// in-flight request is rejected; only a claim older than the TTL
+	// (left behind by a crashed handler) may be taken over. A legacy
+	// in-flight flag with no claim timestamp is stale by definition and
+	// is adopted, so old state cannot block replay forever.
+	//
+	// Crucially, the replay cycle counter is NOT incremented here. A
+	// request that fails or is rejected must not consume a replay round.
+	// It is committed in Step 3 only after the deliveries were requeued.
 	var parent bson.M
 	err = h.collection.FindOneAndUpdate(
 		ctx,
@@ -90,18 +107,22 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 			"$or": bson.A{
 				bson.M{"replay_in_flight": bson.M{"$exists": false}},
 				bson.M{"replay_in_flight": false},
-				bson.M{"replay_claimed_at": bson.M{
-					"$lte": now.Add(-30 * time.Second),
+				// A claim older than the TTL belongs to a crashed holder.
+				bson.M{"replay_in_flight": true, "replay_claimed_at": bson.M{
+					"$lte": now.Add(-replayClaimTTL),
+				}},
+				// A legacy in-flight flag with no timestamp is stale too.
+				bson.M{"replay_in_flight": true, "replay_claimed_at": bson.M{
+					"$exists": false,
 				}},
 			},
 		},
 		bson.M{
 			"$set": bson.M{
-				"last_replayed_at":  now,
 				"replay_in_flight":  true,
 				"replay_claimed_at": now,
+				"replay_token":      claimToken,
 			},
-			"$inc": bson.M{"replay_count": 1},
 		},
 		options.FindOneAndUpdate().SetReturnDocument(options.After),
 	).Decode(&parent)
@@ -120,9 +141,16 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Release only the claim belonging to this tenant and this
-	// particular replay operation.
+	claimHeld := true
+	// releaseClaim clears this request's claim if it still owns it. It is
+	// a no-op once the claim was committed (Step 4) or taken over by a
+	// newer request after this one stalled past the TTL.
 	releaseClaim := func() {
+		if !claimHeld {
+			return
+		}
+		claimHeld = false
+
 		releaseCtx, releaseCancel := context.WithTimeout(
 			context.Background(),
 			3*time.Second,
@@ -132,19 +160,24 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 		_, _ = h.collection.UpdateOne(
 			releaseCtx,
 			bson.M{
-				"_id":               objectID,
-				"tenant_id":         string(tid),
-				"replay_in_flight":  true,
-				"replay_claimed_at": now,
+				"_id":              objectID,
+				"tenant_id":        string(tid),
+				"replay_token":     claimToken,
+				"replay_in_flight": true,
 			},
 			bson.M{
 				"$unset": bson.M{
 					"replay_in_flight":  "",
 					"replay_claimed_at": "",
+					"replay_token":      "",
 				},
 			},
 		)
 	}
+	// On every early return below the claim is released, so a failed
+	// replay leaves the event eligible for another attempt instead of
+	// staying permanently marked as in progress.
+	defer releaseClaim()
 
 	currentCycle := 0
 	switch v := parent["replay_count"].(type) {
@@ -155,8 +188,10 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 	case int:
 		currentCycle = v
 	}
+	nextCycle := currentCycle + 1
 
 	// Step 2: requeue failed deliveries belonging to this tenant only.
+	// Successful deliveries are deliberately left untouched.
 	result, err := h.deliveries.UpdateMany(
 		ctx,
 		bson.M{
@@ -168,7 +203,7 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 			"$set": bson.M{
 				"status":       "pending",
 				"attempts":     0,
-				"replay_cycle": currentCycle,
+				"replay_cycle": nextCycle,
 				"updated_at":   now,
 			},
 			"$unset": bson.M{
@@ -182,6 +217,11 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 		},
 	)
 	if err != nil {
+		// A partial requeue may have moved some children to pending. Recompute
+		// the parent from its children so the event does not remain stuck in
+		// `failed` while its children are awaiting delivery; it stays
+		// replayable either way.
+		_ = h.aggregator.AggregateEvent(ctx, tid, objectID)
 		releaseClaim()
 		writeEventJSON(w, http.StatusInternalServerError, map[string]any{
 			"error": "failed to requeue deliveries",
@@ -190,6 +230,7 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if result.MatchedCount == 0 {
+		_ = h.aggregator.AggregateEvent(ctx, tid, objectID)
 		releaseClaim()
 		writeEventJSON(w, http.StatusConflict, map[string]any{
 			"error": "event has no failed deliveries to replay",
@@ -197,11 +238,55 @@ func (h *EventsHandler) replay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Step 3: recompute parent state from child deliveries.
-	// The reconciler repairs state if aggregation fails.
-	_ = h.aggregator.AggregateEvent(ctx, tid, objectID)
+	// Step 3: commit the replay cycle. The token fence guarantees that a
+	// newer request which took over a stale claim cannot be overwritten
+	// by this older holder. If the claim was lost, the requeue above is
+	// still idempotent and the newer holder will perform its own.
+	commit, commitErr := h.collection.UpdateOne(
+		ctx,
+		bson.M{
+			"_id":              objectID,
+			"tenant_id":        string(tid),
+			"replay_token":     claimToken,
+			"replay_in_flight": true,
+		},
+		bson.M{
+			"$set": bson.M{
+				"replay_count":     nextCycle,
+				"last_replayed_at": now,
+			},
+			"$unset": bson.M{
+				"replay_in_flight":  "",
+				"replay_claimed_at": "",
+				"replay_token":      "",
+			},
+		},
+	)
+	if commitErr != nil {
+		_ = h.aggregator.AggregateEvent(ctx, tid, objectID)
+		releaseClaim()
+		writeEventJSON(w, http.StatusInternalServerError, map[string]any{
+			"error": "failed to commit replay",
+		})
+		return
+	}
+	if commit.MatchedCount == 0 {
+		// The claim was taken over by a newer request past the TTL; that
+		// request owns the authoritative cycle counter. Do not report
+		// success for this one, and do not release the newer claim.
+		claimHeld = false
+		_ = h.aggregator.AggregateEvent(ctx, tid, objectID)
+		writeEventJSON(w, http.StatusConflict, map[string]any{
+			"error": "replay superseded by a newer request",
+		})
+		return
+	}
+	claimHeld = false
 
-	releaseClaim()
+	// Step 4: recompute parent state from child deliveries so the event
+	// re-enters a pending/processing state. The reconciler repairs state
+	// if aggregation fails.
+	_ = h.aggregator.AggregateEvent(ctx, tid, objectID)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)

@@ -197,6 +197,11 @@ The reliability refactor must add or strengthen tests for the following scenario
 | Orphan detection       | Ingestion timestamp is used correctly                       |
 | Reconciliation         | Stale parent status is repaired                             |
 | Replay                 | Failed deliveries are requeued with original event identity |
+| Replay claim           | A live replay rejects a second request; a stale claim is recovered; a rejected or failed replay never consumes a replay cycle |
+| Replay recovery        | A replay that requeued children but failed before aggregating is repaired by the reconciler and never stays `failed` |
+| Rate-limit deferral    | A deferred claim returns to pending without consuming an attempt, recording no attempt or error |
+| Exhausted lease        | An expired lease at the attempt limit becomes `failed`, never recycled to `pending` |
+| Lease vs replay        | Lease recovery and replay never rewind a delivered delivery, and a stale lease holder never overwrites a newer result |
 | Concurrent workers     | Concurrent claims do not produce duplicate ownership        |
 | MongoDB outage         | Worker recovers after database availability returns         |
 

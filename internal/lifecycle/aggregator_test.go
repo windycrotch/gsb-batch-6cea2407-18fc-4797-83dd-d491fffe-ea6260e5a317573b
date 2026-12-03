@@ -292,3 +292,70 @@ func TestAggregateRespectsDisabled(t *testing.T) {
 		t.Errorf("status = %q, want %q", got, StatusDisabled)
 	}
 }
+
+// TestAggregateReplayConvergence proves the parent tracks its children
+// through a replay cycle: failed -> (children requeued) pending ->
+// (children delivered) delivered. Each step re-derives the parent purely
+// from the child deliveries, matching the replay contract that the parent
+// must never stay stuck in a terminal state while children are active.
+func TestAggregateReplayConvergence(t *testing.T) {
+	db := newAggregatorTestDB(t, "relay_lifecycle_replay_convergence")
+	events := db.Collection("events")
+	deliveries := db.Collection("deliveries")
+
+	eventID := seedEvent(t, events, 2)
+	deliveredID := seedDelivery(t, deliveries, eventID, "delivered")
+	failedID := seedDelivery(t, deliveries, eventID, "failed")
+
+	ctx := context.Background()
+	agg := NewAggregator(events, deliveries)
+
+	// Mixed outcome: one delivered, one failed -> parent failed.
+	if err := agg.AggregateEvent(ctx, aggregatorTestTenant, eventID); err != nil {
+		t.Fatalf("aggregate mixed: %v", err)
+	}
+	if got := readEventStatus(t, events, eventID); got != StatusFailed {
+		t.Fatalf("mixed status = %q; want failed", got)
+	}
+
+	// Replay requeues the failed child but leaves the delivered one alone.
+	if _, err := deliveries.UpdateOne(
+		ctx,
+		bson.M{"_id": failedID},
+		bson.M{"$set": bson.M{"status": "pending", "attempts": 0}},
+	); err != nil {
+		t.Fatalf("requeue failed child: %v", err)
+	}
+
+	if err := agg.AggregateEvent(ctx, aggregatorTestTenant, eventID); err != nil {
+		t.Fatalf("aggregate after requeue: %v", err)
+	}
+	if got := readEventStatus(t, events, eventID); got != StatusPending {
+		t.Fatalf("status after requeue = %q; want pending", got)
+	}
+
+	// The delivered child was not rewound by the requeue.
+	var child bson.M
+	if err := deliveries.FindOne(ctx, bson.M{"_id": deliveredID}).Decode(&child); err != nil {
+		t.Fatalf("read delivered child: %v", err)
+	}
+	if child["status"] != "delivered" {
+		t.Errorf("delivered child status = %v; want delivered (untouched by replay)", child["status"])
+	}
+
+	// The replayed child now succeeds -> parent delivered.
+	if _, err := deliveries.UpdateOne(
+		ctx,
+		bson.M{"_id": failedID},
+		bson.M{"$set": bson.M{"status": "delivered"}},
+	); err != nil {
+		t.Fatalf("mark replayed child delivered: %v", err)
+	}
+
+	if err := agg.AggregateEvent(ctx, aggregatorTestTenant, eventID); err != nil {
+		t.Fatalf("aggregate after replay success: %v", err)
+	}
+	if got := readEventStatus(t, events, eventID); got != StatusDelivered {
+		t.Errorf("status after replay success = %q; want delivered", got)
+	}
+}

@@ -58,12 +58,14 @@ Every `/v1/*` route and `/metrics` requires `Authorization: Bearer <RELAY_API_KE
 | 401 | `invalid or missing API key` | As above. | Fix the credential. |
 | 405 | `method not allowed` | A method other than `POST` was used on a `/v1/events/...` path that is not `GET .../{id}`, `.../attempts` or `.../deliveries`. | Use `POST`. |
 | 409 | `event not found, delivery status is not failed, or replay already in progress` | No event with this ID has `delivery_status` `failed` and a free replay claim. The handler returns this one message for all three cases. | Check the event with `GET /v1/events/{id}`. If its status is `failed` and another replay is running, wait (a claim expires after 30 seconds) and retry; otherwise do not retry. |
-| 409 | `event has no failed deliveries to replay` | The event is `failed` but none of its deliveries are in `failed` state. | Do not retry; inspect `GET /v1/events/{id}/deliveries`. |
+| 409 | `event has no failed deliveries to replay` | The event is `failed` but none of its deliveries are in `failed` state. The claim is released and the parent is recomputed from its children. | Do not retry; inspect `GET /v1/events/{id}/deliveries`. |
+| 409 | `replay superseded by a newer request` | This request held a claim that exceeded the 30-second TTL and was taken over by a newer replay request. This request's requeue still ran, but the newer request owns the authoritative replay cycle. | Do not retry; the newer request is authoritative. |
 | 500 | `failed to claim replay` | The claim update failed in the database. | Retry with backoff. |
-| 500 | `failed to requeue deliveries` | Requeuing the failed deliveries failed; the replay claim is released. | Retry with backoff. |
+| 500 | `failed to requeue deliveries` | Requeuing the failed deliveries failed; the replay claim is released and the parent is recomputed. A failed replay never consumes a replay cycle. | Retry with backoff. |
+| 500 | `failed to commit replay` | The replay cycle could not be committed; the claim is released and the parent is recomputed. | Retry with backoff. |
 | 503 | `webhook delivery is disabled` | The server was started without delivery components. | Not retryable until the operator enables delivery. |
 
-A request whose path does not end in `/replay` (or has extra path segments before it) returns a plain-text `404 page not found` after the API key check.
+A replay only increments `replay_count` when it actually requeues at least one failed delivery. Rejected requests, requests that find nothing to requeue, and requests that fail partway all leave the counter unchanged, so a replay can be retried safely. Requeueing resets the failed children to `pending`, clears their leases and retry schedule, and the normal worker/aggregation path drives the parent out of `failed` (`pending` or `processing`, then `delivered` or `failed`).
 
 ### `GET /v1/events` (list events)
 

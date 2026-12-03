@@ -116,7 +116,16 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 		reconcileDuration.Observe(time.Since(start).Seconds())
 	}()
 
-	// 1. Heal expired delivery leases.
+	// 1. Fail expired leases that have no attempts left, then heal the
+	// remaining expired leases back to pending. Order matters: an
+	// exhausted delivery must become failed, never pending.
+	failedDeliveries, err := r.store.FailExhaustedLeases(ctx, time.Now().UTC())
+	if err != nil {
+		r.logger.Error("failed to fail exhausted delivery leases", "error", err)
+	} else if len(failedDeliveries) > 0 {
+		r.logger.Info("failed expired exhausted delivery leases", "count", len(failedDeliveries))
+	}
+
 	resetCount, err := r.store.ResetExpiredLeases(ctx, time.Now().UTC())
 	if err != nil {
 		r.logger.Error("failed to reset expired delivery leases", "error", err)

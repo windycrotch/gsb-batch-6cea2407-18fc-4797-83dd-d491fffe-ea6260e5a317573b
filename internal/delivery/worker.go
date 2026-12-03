@@ -58,6 +58,25 @@ type claimResult struct {
 	Endpoint endpoints.Endpoint
 }
 
+// attemptAvailableExpr matches deliveries that still have a retry budget.
+// Using $expr keeps the check in the same atomic query as the claim, so a
+// delivery whose final attempt was consumed can never be claimed again.
+// A missing max_attempts (legacy document) is treated as unlimited.
+func attemptAvailableExpr() bson.M {
+	return bson.M{"$lt": bson.A{
+		"$attempts",
+		bson.M{"$ifNull": bson.A{"$max_attempts", int32(1 << 30)}},
+	}}
+}
+
+// exhaustedExpr matches deliveries that have used up every attempt.
+func exhaustedExpr() bson.M {
+	return bson.M{"$gte": bson.A{
+		"$attempts",
+		bson.M{"$ifNull": bson.A{"$max_attempts", int32(1 << 30)}},
+	}}
+}
+
 type eventRecord struct {
 	ID             bson.ObjectID  `bson:"_id"`
 	TenantID       string         `bson:"tenant_id"`
@@ -199,17 +218,27 @@ func (w *Worker) InFlightDeliveries() int {
 }
 
 // aggregate is a best-effort wrapper around the lifecycle aggregator.
+//
+// The caller's context may already be cancelled: a worker draining during
+// shutdown must still be able to record the parent's derived state for
+// deliveries it already terminalized, otherwise the event is stranded
+// non-terminal until the reconciler runs. Detach from cancellation while
+// keeping any request-scoped values.
 func (w *Worker) aggregate(ctx context.Context, tid tenant.TenantID, eventID bson.ObjectID) {
 	if w.aggregator == nil {
 		return
 	}
-	aggregateCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	aggregateCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		5*time.Second,
+	)
 	defer cancel()
 	if err := w.aggregator.AggregateEvent(aggregateCtx, tid, eventID); err != nil {
 		w.logger.Error(
 			"lifecycle aggregation failed",
 			"event_id", eventID.Hex(),
 			"error_type", fmt.Sprintf("%T", err),
+			"error", err.Error(),
 		)
 	}
 }
@@ -226,6 +255,10 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 		// The worker is a global dispatcher, but it must never claim legacy
 		// or malformed records that cannot be assigned to a tenant.
 		"tenant_id": bson.M{"$type": "string", "$regex": "\\S"},
+		// A delivery that has already used its final attempt must never be
+		// claimed again. This closes the window where a pending record with
+		// attempts == max_attempts (for example left behind by a crash or a
+		// racing recovery) would be sent one extra time before failing.
 		"$or": []bson.M{
 			{
 				"status": StatusPending,
@@ -239,6 +272,7 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 				"lease_until": bson.M{"$lte": now},
 			},
 		},
+		"$expr": attemptAvailableExpr(),
 	}
 
 	update := bson.M{
@@ -320,14 +354,26 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 func (w *Worker) failExhaustedLeases(ctx context.Context) error {
 	now := time.Now().UTC()
 
+	// Any exhausted delivery that is either processing with an expired
+	// lease or pending (a state it can be left in by a crash or a racing
+	// recovery) has no work left to do and must be terminal. A processing
+	// delivery that still holds a fresh lease is excluded: a live worker
+	// owns it and will write its own outcome.
+	exhaustedFilter := bson.M{
+		"tenant_id": bson.M{"$type": "string", "$regex": "\\S"},
+		"$or": []bson.M{
+			{
+				"status":      StatusProcessing,
+				"lease_until": bson.M{"$lte": now},
+			},
+			{"status": StatusPending},
+		},
+		"$expr": exhaustedExpr(),
+	}
+
 	cursor, err := w.deliveries.Find(
 		ctx,
-		bson.M{
-			"tenant_id":   bson.M{"$type": "string", "$regex": "\\S"},
-			"status":      StatusProcessing,
-			"lease_until": bson.M{"$lte": now},
-			"$expr":       bson.M{"$gte": bson.A{"$attempts", "$max_attempts"}},
-		},
+		exhaustedFilter,
 		options.Find().SetProjection(bson.M{"_id": 1, "event_id": 1, "tenant_id": 1}),
 	)
 	if err != nil {
@@ -366,12 +412,12 @@ func (w *Worker) failExhaustedLeases(ctx context.Context) error {
 
 	result, err := w.deliveries.UpdateMany(
 		ctx,
-		bson.M{
-			"tenant_id":   bson.M{"$type": "string", "$regex": "\\S"},
-			"status":      StatusProcessing,
-			"lease_until": bson.M{"$lte": now},
-			"$expr":       bson.M{"$gte": bson.A{"$attempts", "$max_attempts"}},
-		},
+		// Re-apply the full filter (status + expired lease + attempts bound)
+		// at update time so a delivery that a concurrent worker reclaimed
+		// with a fresh lease, or that replay requeued, is never failed by a
+		// stale listing. MongoDB re-evaluates this filter per document
+		// atomically.
+		exhaustedFilter,
 		bson.M{
 			"$set": bson.M{
 				"status":     StatusFailed,
@@ -568,7 +614,12 @@ func (w *Worker) processOne(ctx context.Context) error {
 func (w *Worker) releaseClaim(ctx context.Context, delivery Delivery) error {
 	now := time.Now().UTC()
 
-	result, err := w.deliveries.UpdateOne(
+	// Releasing is a no-op for a caller that no longer owns the lease. The
+	// delivery may have been reclaimed by another worker, reset by the
+	// reconciler, requeued by replay, or already delivered — in every case
+	// its current state is newer and must not be rewound to pending. A
+	// zero matched count is therefore success, not an error.
+	_, err := w.deliveries.UpdateOne(
 		ctx,
 		bson.M{"_id": delivery.ID, "tenant_id": delivery.TenantID, "status": StatusProcessing, "lease_token": delivery.LeaseToken},
 		bson.M{
@@ -579,7 +630,6 @@ func (w *Worker) releaseClaim(ctx context.Context, delivery Delivery) error {
 	if err != nil {
 		return fmt.Errorf("release claimed delivery: %w", err)
 	}
-	_ = result
 	return nil
 }
 

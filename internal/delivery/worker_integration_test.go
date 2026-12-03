@@ -1446,13 +1446,19 @@ func TestWorkerIntegrationRateLimitIndependentEndpoints(t *testing.T) {
 		t, db.endpoints, unlimitedServer.URL, "", 3, 0,
 	)
 
-	for i := 0; i < limitedTotal; i++ {
-		eventID := insertWorkerIntegrationEvent(t, db.events)
-		insertWorkerIntegrationDelivery(t, db.deliveries, eventID, limitedEndpointID, 3)
-	}
+	// Insert the unlimited deliveries first so their created_at ordering
+	// puts them ahead of the throttled ones in the worker's claim order.
+	// Otherwise the single global scheduler would keep claiming and
+	// deferring the throttled (earlier) deliveries, starving the unlimited
+	// endpoint for the duration of the rate-limit window and making this
+	// test depend on wall-clock timing rather than endpoint independence.
 	for i := 0; i < unlimitedTotal; i++ {
 		eventID := insertWorkerIntegrationEvent(t, db.events)
 		insertWorkerIntegrationDelivery(t, db.deliveries, eventID, unlimitedEndpointID, 3)
+	}
+	for i := 0; i < limitedTotal; i++ {
+		eventID := insertWorkerIntegrationEvent(t, db.events)
+		insertWorkerIntegrationDelivery(t, db.deliveries, eventID, limitedEndpointID, 3)
 	}
 
 	worker := NewWorker(
@@ -1478,20 +1484,296 @@ func TestWorkerIntegrationRateLimitIndependentEndpoints(t *testing.T) {
 		worker.Run(ctx)
 	}()
 
+	// The worker is a single global scheduler: a rate-limited deferral makes
+	// it inspect the limited delivery, defer it, and then wait for the
+	// poll-interval tick before it can pick up the next delivery. With
+	// several limited deliveries queued ahead of the unlimited ones this
+	// can legitimately take longer than a fixed short window, so derive the
+	// deadline from the poll interval rather than hard-coding 3 seconds.
+	deliveryDeadline := 2 * time.Second
+	for i := 0; i < limitedTotal; i++ {
+		deliveryDeadline += 2 * time.Duration(worker.config.PollInterval)
+	}
+
 	waitForCondition(
 		t,
 		"unlimited endpoint delivered all events",
-		3*time.Second,
+		deliveryDeadline,
 		func() bool {
 			return unlimitedCount.Load() == unlimitedTotal
 		},
 	)
 
 	if limitedCount.Load() >= limitedTotal {
-		t.Errorf("limited endpoint received %d requests within 3s at %d rps; limit was not enforced",
+		t.Errorf("limited endpoint received %d requests at %d rps while the unlimited endpoint drained; limit was not enforced",
 			limitedCount.Load(), rateLimitRPS)
 	}
 
 	cancel()
 	<-done
+}
+
+// ---------------------------------------------------------------
+// Rate-limit deferral does not consume retry budget
+// ---------------------------------------------------------------
+
+// TestWorkerIntegrationRateLimitedDeferralDoesNotConsumeAttempt drives a
+// delivery whose endpoint is rate limited to exhaustion. Each poll claims
+// the delivery, finds no token, and releases it. None of those polls may
+// consume an attempt, record a failure attempt, or schedule a backoff.
+func TestWorkerIntegrationRateLimitedDeferralDoesNotConsumeAttempt(t *testing.T) {
+	db := newWorkerIntegrationDB(t)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	// max_attempts is well above the number of polls so the delivery is not
+	// exhausted by the test itself; the deferrals must keep attempts at 0.
+	eventID := insertWorkerIntegrationEvent(t, db.events)
+	endpointID := insertWorkerIntegrationEndpointWithRateLimit(
+		t, db.endpoints, server.URL, "", 5, 1,
+	)
+	deliveryID := insertWorkerIntegrationDelivery(t, db.deliveries, eventID, endpointID, 5)
+
+	worker := newIntegrationWorker(db, time.Second)
+
+	// Consume the single burst token so every poll in this loop is deferred
+	// by the per-endpoint rate limiter.
+	worker.rateLimiter.allow(endpointID, 1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for i := 0; i < 5; i++ {
+		err := worker.processOne(ctx)
+		if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
+			t.Fatalf("poll %d: unexpected error: %v", i, err)
+		}
+
+		state := readWorkerDeliveryState(t, db.deliveries, deliveryID)
+		if state.Attempts != 0 {
+			t.Fatalf("poll %d: attempts = %d; want 0 (deferrals must not consume attempts)",
+				i, state.Attempts)
+		}
+		if state.NextAttemptAt != nil {
+			t.Fatalf("poll %d: next_attempt_at = %v; want unset for a deferred delivery",
+				i, state.NextAttemptAt)
+		}
+		if state.LastError != "" {
+			t.Fatalf("poll %d: last_error = %q; want empty for a deferred delivery",
+				i, state.LastError)
+		}
+	}
+
+	if got := len(readWorkerAttempts(t, db.attempts, eventID, endpointID)); got != 0 {
+		t.Errorf("persisted attempts = %d; want 0 (deferrals record no attempt)", got)
+	}
+}
+
+// TestWorkerIntegrationDeferredClaimRemainsClaimable verifies that a
+// rate-limited deferral leaves the delivery in a state the same worker can
+// reclaim immediately, so a deferred delivery is not stranded behind a
+// scheduled backoff it never earned.
+func TestWorkerIntegrationDeferredClaimRemainsClaimable(t *testing.T) {
+	db := newWorkerIntegrationDB(t)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	eventID := insertWorkerIntegrationEvent(t, db.events)
+	endpointID := insertWorkerIntegrationEndpointWithRateLimit(
+		t, db.endpoints, server.URL, "", 3, 1,
+	)
+	deliveryID := insertWorkerIntegrationDelivery(t, db.deliveries, eventID, endpointID, 3)
+
+	worker := newIntegrationWorker(db, time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	claim, err := worker.claim(ctx)
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	if claim.Delivery.ID != deliveryID {
+		t.Fatalf("claimed delivery = %s; want %s", claim.Delivery.ID.Hex(), deliveryID.Hex())
+	}
+	if err := worker.releaseClaim(ctx, claim.Delivery); err != nil {
+		t.Fatalf("release deferred claim: %v", err)
+	}
+
+	state := readWorkerDeliveryState(t, db.deliveries, deliveryID)
+	if state.Status != StatusPending {
+		t.Fatalf("status = %q; want pending", state.Status)
+	}
+	if state.Attempts != 0 {
+		t.Errorf("attempts = %d; want 0", state.Attempts)
+	}
+	if state.NextAttemptAt != nil {
+		t.Errorf("next_attempt_at = %v; want unset (deferred delivery waits for the next poll)", state.NextAttemptAt)
+	}
+	if state.LeaseUntil != nil || state.LeaseToken != "" {
+		t.Errorf("lease not cleared: until=%v token=%q", state.LeaseUntil, state.LeaseToken)
+	}
+}
+
+// ---------------------------------------------------------------
+// Exhausted records always converge to failed
+// ---------------------------------------------------------------
+
+// TestWorkerIntegrationFailsPendingExhaustedLease covers the crash window
+// where a delivery is left pending with attempts == max_attempts. The
+// worker must never send it again and must terminalize it as failed.
+func TestWorkerIntegrationFailsPendingExhaustedLease(t *testing.T) {
+	db := newWorkerIntegrationDB(t)
+
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	eventID := insertWorkerIntegrationEvent(t, db.events)
+	endpointID := insertWorkerIntegrationEndpoint(t, db.endpoints, server.URL, "", 2)
+	deliveryID := insertWorkerIntegrationDelivery(t, db.deliveries, eventID, endpointID, 2)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := db.deliveries.UpdateOne(
+		ctx,
+		bson.M{"_id": deliveryID},
+		bson.M{
+			"$set": bson.M{
+				"status":   StatusPending,
+				"attempts": 2,
+			},
+			"$unset": bson.M{"next_attempt_at": ""},
+		},
+	); err != nil {
+		t.Fatalf("seed pending exhausted delivery: %v", err)
+	}
+
+	worker := newIntegrationWorker(db, time.Second)
+	if err := worker.processOne(context.Background()); !errors.Is(err, mongo.ErrNoDocuments) {
+		t.Fatalf("processOne error = %v; want mongo.ErrNoDocuments", err)
+	}
+
+	state := readWorkerDeliveryState(t, db.deliveries, deliveryID)
+	if state.Status != StatusFailed {
+		t.Errorf("status = %q; want failed", state.Status)
+	}
+	if state.Attempts != 2 {
+		t.Errorf("attempts = %d; want 2 (unchanged)", state.Attempts)
+	}
+	if requests.Load() != 0 {
+		t.Errorf("webhook requests = %d; want 0 (exhausted record must not be retried)",
+			requests.Load())
+	}
+}
+
+// TestWorkerIntegrationExhaustedSweepRechecksFilter protects delivered
+// deliveries from an exhausted-lease sweep racing with a successful claim.
+// A processing delivery with a fresh lease must never be failed by the
+// sweep, even when attempts == max_attempts.
+func TestWorkerIntegrationExhaustedSweepDoesNotFailFreshLease(t *testing.T) {
+	db := newWorkerIntegrationDB(t)
+
+	eventID := insertWorkerIntegrationEvent(t, db.events)
+	endpointID := insertWorkerIntegrationEndpoint(t, db.endpoints, "http://placeholder", "", 1)
+	deliveryID := insertWorkerIntegrationDelivery(t, db.deliveries, eventID, endpointID, 1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	now := time.Now().UTC()
+	if _, err := db.deliveries.UpdateOne(
+		ctx,
+		bson.M{"_id": deliveryID},
+		bson.M{"$set": bson.M{
+			"status":      StatusProcessing,
+			"attempts":    1,
+			"lease_until": now.Add(time.Minute),
+			"lease_token": "live-token",
+		}},
+	); err != nil {
+		t.Fatalf("seed live lease: %v", err)
+	}
+
+	worker := newIntegrationWorker(db, time.Second)
+	if err := worker.failExhaustedLeases(context.Background()); err != nil {
+		t.Fatalf("failExhaustedLeases: %v", err)
+	}
+
+	state := readWorkerDeliveryState(t, db.deliveries, deliveryID)
+	if state.Status != StatusProcessing {
+		t.Errorf("status = %q; want processing (live lease must not be failed)", state.Status)
+	}
+	if state.LeaseToken != "live-token" {
+		t.Errorf("lease_token = %q; want live-token", state.LeaseToken)
+	}
+}
+
+// TestWorkerIntegrationStaleOwnerCannotRewindDelivered is the core
+// lease/replay safety invariant: once a delivery is delivered, neither a
+// slow worker that still holds an old lease token nor a concurrent lease
+// reset may move it back to pending or processing. Only a genuine replay
+// may requeue it.
+func TestWorkerIntegrationStaleOwnerCannotRewindDelivered(t *testing.T) {
+	db := newWorkerIntegrationDB(t)
+
+	eventID := insertWorkerIntegrationEvent(t, db.events)
+	endpointID := insertWorkerIntegrationEndpoint(t, db.endpoints, "http://placeholder", "", 1)
+	deliveryID := insertWorkerIntegrationDelivery(t, db.deliveries, eventID, endpointID, 1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	now := time.Now().UTC()
+	if _, err := db.deliveries.UpdateOne(
+		ctx,
+		bson.M{"_id": deliveryID},
+		bson.M{"$set": bson.M{
+			"status":       StatusDelivered,
+			"attempts":     1,
+			"delivered_at": now,
+			"updated_at":   now,
+		}},
+	); err != nil {
+		t.Fatalf("seed delivered: %v", err)
+	}
+
+	worker := newIntegrationWorker(db, time.Second)
+
+	// A stale worker that thinks it owns the delivery tries to release it
+	// and also to record a terminal failure. Neither may rewind delivered.
+	stale := Delivery{
+		ID:         deliveryID,
+		TenantID:   string(workerIntegrationTenant),
+		LeaseToken: "stale-token",
+	}
+	if err := worker.releaseClaim(ctx, stale); err != nil {
+		t.Fatalf("stale releaseClaim: %v", err)
+	}
+	if err := worker.recordFailure(ctx, stale, "stale error"); err != nil &&
+		!strings.Contains(err.Error(), "no longer owned by this lease") {
+		t.Fatalf("stale recordFailure: %v", err)
+	}
+	if err := worker.recordSuccess(ctx, stale); err != nil &&
+		!strings.Contains(err.Error(), "no longer owned by this lease") {
+		t.Fatalf("stale recordSuccess: %v", err)
+	}
+
+	state := readWorkerDeliveryState(t, db.deliveries, deliveryID)
+	if state.Status != StatusDelivered {
+		t.Errorf("status = %q; want delivered (immutable once delivered)", state.Status)
+	}
+	if state.DeliveredAt == nil || !state.DeliveredAt.Equal(now.Truncate(time.Millisecond)) {
+		// BSON datetime precision is milliseconds.
+		t.Errorf("delivered_at changed: %v; want %v", state.DeliveredAt, now.Truncate(time.Millisecond))
+	}
+	if state.Attempts != 1 {
+		t.Errorf("attempts = %d; want 1 (unchanged)", state.Attempts)
+	}
 }
