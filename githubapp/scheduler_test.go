@@ -22,14 +22,21 @@ import (
 )
 
 type AsyncHandler struct {
-	Block  chan struct{}
-	Called chan bool
-	Error  error
+	Block   chan struct{}
+	Started chan struct{}
+	Called  chan bool
+	Error   error
 }
 
 func (h *AsyncHandler) Handles() []string { return []string{"ping"} }
 
 func (h *AsyncHandler) Handle(ctx context.Context, eventType, id string, payload []byte) error {
+	if h.Started != nil {
+		select {
+		case h.Started <- struct{}{}:
+		default:
+		}
+	}
 	if h.Block != nil {
 		<-h.Block
 	}
@@ -140,7 +147,11 @@ func TestQueueAsyncScheduler(t *testing.T) {
 
 	t.Run("rejectEventsWhenFull", func(t *testing.T) {
 		s := QueueAsyncScheduler(1, 1)
-		h := AsyncHandler{Block: make(chan struct{}), Called: make(chan bool, 1)}
+		h := AsyncHandler{
+			Block:   make(chan struct{}),
+			Started: make(chan struct{}, 1),
+			Called:  make(chan bool, 1),
+		}
 		ctx := context.Background()
 		d := Dispatch{
 			Handler: &h,
@@ -149,8 +160,29 @@ func TestQueueAsyncScheduler(t *testing.T) {
 		if err := s.Schedule(ctx, d); err != nil {
 			t.Fatalf("unexpected error scheduling first dispatch: %v", err)
 		}
+
+		// Wait until the worker has picked up the first dispatch, then fill
+		// the single queue slot so capacity rejection is deterministic.
+		select {
+		case <-h.Started:
+		case <-time.After(100 * time.Millisecond):
+			t.Fatalf("handler was not called after scheduling first dispatch")
+		}
+		if err := s.Schedule(ctx, d); err != nil {
+			t.Fatalf("unexpected error scheduling queued dispatch: %v", err)
+		}
+
 		if err := s.Schedule(ctx, d); err != ErrCapacityExceeded {
 			t.Fatalf("expected ErrCapacityExceeded, but got: %v", err)
+		}
+
+		close(h.Block)
+		for i := 0; i < 2; i++ {
+			select {
+			case <-h.Called:
+			case <-time.After(100 * time.Millisecond):
+				t.Fatalf("dispatch %d was not handled", i+1)
+			}
 		}
 	})
 }

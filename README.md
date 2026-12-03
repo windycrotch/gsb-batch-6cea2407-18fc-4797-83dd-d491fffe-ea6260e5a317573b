@@ -127,6 +127,45 @@ The following schedulers are included in the library:
 `AsyncScheduler` and `QueueAsyncScheduler` support several additional options
 and customizations; see the documentation for details.
 
+### Delivery Lifecycle
+
+Asynchronous schedulers track a lifecycle for each delivery. Every delivery is
+in exactly one of the following states, and transitions are reported to an
+optional `DeliveryObserver` configured with `WithDeliveryObserver`:
+
+| state | meaning |
+| ----- | ------- |
+| `queued` | accepted, waiting for a worker |
+| `running` | a worker is executing the handler |
+| `completed` | the handler returned without an error |
+| `failed` | the handler returned an error or panicked |
+| `rejected` | the delivery was not accepted and will never execute |
+| `not_started` | accepted, but shutdown reached its deadline before it started |
+
+Accepted deliveries are retained in a bounded history and can be inspected with
+`DeliveryStatus(deliveryID)` or `Deliveries()`. Handler errors never change the
+response that was already sent; they are reported exactly once to the
+`AsyncErrorCallback`.
+
+Schedulers implement `Shutdown(ctx)`, which stops accepting new deliveries and
+waits for accepted deliveries to finish or for the context deadline. When the
+deadline is reached, deliveries that never started are marked `not_started`
+with `ErrShutdownTimeout`; running deliveries are allowed to finish.
+
+### Scheduling Rejections
+
+`Schedule` returns distinct errors so that applications can respond correctly:
+
+| error | dispatcher response | meaning |
+| ----- | -------------------- | ------- |
+| `ErrCapacityExceeded` | `429 Too Many Requests` | queue is full |
+| `ErrDuplicateDelivery` | `409 Conflict` | the same delivery ID is already queued or running |
+| `ErrShuttingDown` | `503 Service Unavailable` | the scheduler is stopping |
+
+A rejected delivery is never executed. A delivery ID that arrives while the
+original is still queued or running is rejected as a duplicate; once the
+original finishes, the same ID is processed as a new event.
+
 ## Structured Logging
 
 `go-githubapp` uses [rs/zerolog](https://github.com/rs/zerolog) for structured

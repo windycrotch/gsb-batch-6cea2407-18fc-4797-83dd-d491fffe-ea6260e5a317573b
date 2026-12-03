@@ -221,9 +221,19 @@ func MetricsErrorCallback(reg metrics.Registry) ErrorCallback {
 			http.Error(w, "Invalid webhook headers or payload", http.StatusBadRequest)
 			return
 		}
+		if errors.Is(err, ErrShuttingDown) {
+			logger.Warn().Msg("Rejecting webhook event because the dispatcher is shutting down")
+			http.Error(w, "Dispatcher is shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		if errors.Is(err, ErrDuplicateDelivery) {
+			logger.Warn().Msg("Rejecting webhook event because the delivery is already in progress")
+			http.Error(w, "Delivery is already in progress", http.StatusConflict)
+			return
+		}
 		if errors.Is(err, ErrCapacityExceeded) {
 			logger.Warn().Msg("Dropping webhook event due to over-capacity scheduler")
-			http.Error(w, "No capacity available to processes this event", http.StatusServiceUnavailable)
+			http.Error(w, "No capacity available to processes this event", http.StatusTooManyRequests)
 			return
 		}
 
