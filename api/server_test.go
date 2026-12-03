@@ -70,6 +70,7 @@ func stubServer(t *testing.T, languages []string, languagesErr, runErr error) *s
 
 	run := &serverRun{}
 	replace(t, &initDatabase, func() error { return nil })
+	replace(t, &initCatalog, func() error { return nil })
 	replace(t, &getAvailableLanguages, func() ([]string, error) { return languages, languagesErr })
 	replace(t, &runServer, func(r *gin.Engine, addr string) error {
 		run.router, run.addr = r, addr

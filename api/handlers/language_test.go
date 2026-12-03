@@ -363,34 +363,32 @@ func TestGetLanguageData_IncompleteTableData(t *testing.T) {
 	assert.NotContains(t, resp.Data, "nouns")
 }
 
-// TestGetLanguageData_SanitizeLanguageCodeFails tests the defensive branch where sanitization fails during the loop.
-func TestGetLanguageData_SanitizeLanguageCodeFails(t *testing.T) {
+// TestGetLanguageData_WellFormedUnpublishedCode tests that a well-formed code
+// which is not published reaches the availability check and returns 404,
+// instead of being rejected as a malformed code.
+func TestGetLanguageData_WellFormedUnpublishedCode(t *testing.T) {
 	router := setupLanguageDataTestRouter(t)
-	initLanguageValidator(t, []string{"en"})
+	// Note: An empty validator map means no language is marked as published.
+	validators.InitLanguageValidator(nil)
+	t.Cleanup(func() { validators.InitLanguageValidator(nil) })
 
 	stubLanguageData(
 		t,
 		func() ([]string, error) { return []string{"en"}, nil },
-		func(_ string) ([]string, error) {
-			validators.InitLanguageValidator(nil)
-			return []string{"nouns"}, nil
-		},
-		func(_ string) (string, error) { return "2026-10-20", nil },
-		func(_, _ string) (map[string]any, error) {
-			return map[string]any{"schema": map[string]string{"singular": "string"}}, nil
-		},
+		nil,
+		nil,
+		nil,
 	)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/data/en", nil)
+	// "zz" has a valid ISO 639-1 shape but is not published.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/data/zz", nil)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 
-	require.Equal(t, http.StatusOK, rec.Code)
-	var resp models.LanguageDataResponse
+	require.Equal(t, http.StatusNotFound, rec.Code)
+	var resp models.ErrorResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	assert.Equal(t, "en", resp.Language)
-	assert.Empty(t, resp.Contract.Fields["nouns"])
-	assert.Empty(t, resp.Data["nouns"])
+	assert.Equal(t, "Language 'zz' not supported", resp.Error)
 }
 
 // TestGetLanguageData_InvalidLanguageCode tests that invalid language code formats return 400 Bad Request.
@@ -408,7 +406,6 @@ func TestGetLanguageData_InvalidLanguageCode(t *testing.T) {
 		{name: "numeric code", lang: "12"},
 		{name: "alphanumeric code", lang: "e1"},
 		{name: "special characters", lang: "e!"},
-		{name: "unsupported format code not in validator", lang: "zz"},
 	}
 
 	for _, tt := range tests {
@@ -744,10 +741,6 @@ func TestGetLanguageVersion_InvalidLanguageCode(t *testing.T) {
 		{
 			name: "code with special character",
 			url:  "/api/v1/data-version/e$",
-		},
-		{
-			name: "unsupported valid-length code not in supported languages map",
-			url:  "/api/v1/data-version/xx",
 		},
 	}
 

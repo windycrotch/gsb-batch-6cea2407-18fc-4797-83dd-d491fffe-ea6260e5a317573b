@@ -331,17 +331,37 @@ log "Found $SQLITE_FILES SQLite files to copy"
 
 cd "$PROJECT_ROOT"
 mkdir -p "$PACKS_DIR"
-log "📁 Copying SQLite files to server..."
-cp -f "$TEMP_DIR/scribe_data_sqlite_export"/*.sqlite "$PACKS_DIR/" || {
-    error "Failed to copy SQLite files to $PACKS_DIR"
+
+# Packs are staged in an isolated directory and published as one atomic
+# snapshot, so a failure here never leaves $PACKS_DIR half updated: the running
+# server keeps serving the previous complete snapshot until publication commits.
+RELEASE_DIR="$TEMP_DIR/release-packs"
+CATALOG_DIR="${CATALOG_DIR:-./catalog}"
+CATALOG_WORK_DIR="${CATALOG_WORK_DIR:-./catalog-work}"
+PUBLISH_ID="${PUBLISH_ID:-${SCRIBE_DATA_VERSION:-$(date +%Y%m%d%H%M%S)}}"
+
+log "📁 Staging SQLite files for atomic publication..."
+rm -rf "$RELEASE_DIR"
+mkdir -p "$RELEASE_DIR"
+cp -f "$TEMP_DIR/scribe_data_sqlite_export"/*.sqlite "$RELEASE_DIR/" || {
+    error "Failed to stage SQLite files in $RELEASE_DIR"
+    rm -rf "$RELEASE_DIR"
     exit 1
 }
 
-log "Copied files:"
-ls -la "$PACKS_DIR"/*.sqlite | while read -r line; do
+log "Staged files:"
+ls -la "$RELEASE_DIR"/*.sqlite | while read -r line; do
     log "  ✅ $line"
 done
-success "SQLite files copied successfully"
+
+log "🚢 Publishing snapshot '$PUBLISH_ID' atomically..."
+make publish ID="$PUBLISH_ID" SOURCE="$RELEASE_DIR" CATALOG="$CATALOG_DIR" WORK="$CATALOG_WORK_DIR" || {
+    error "Atomic publication failed; the previous snapshot remains active"
+    rm -rf "$RELEASE_DIR"
+    exit 1
+}
+rm -rf "$RELEASE_DIR"
+success "SQLite files published successfully as snapshot '$PUBLISH_ID'"
 
 # MARK: To Contracts
 

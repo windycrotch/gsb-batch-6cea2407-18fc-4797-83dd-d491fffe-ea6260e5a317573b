@@ -27,10 +27,21 @@ func InitLanguageValidator(langs []string) {
 	}
 }
 
+// IsWellFormedLanguageCode checks the ISO 639-1 shape of a language code
+// (exactly two lowercase ASCII letters) without consulting the configured
+// support map. Whether the language is published is decided separately against
+// the active snapshot, so a well-formed but unpublished code yields 404 rather
+// than being conflated with a malformed code.
+func IsWellFormedLanguageCode(lang string) bool {
+	return len(lang) == 2 && lang == strings.ToLower(lang) &&
+		lang[0] >= 'a' && lang[0] <= 'z' &&
+		lang[1] >= 'a' && lang[1] <= 'z'
+}
+
 // IsValidLanguageCode checks if the language code is a valid ISO 639-1 code
 // and that it is among the supported languages.
 func IsValidLanguageCode(lang string) bool {
-	if len(lang) != 2 || lang != strings.ToLower(lang) {
+	if !IsWellFormedLanguageCode(lang) {
 		return false
 	}
 

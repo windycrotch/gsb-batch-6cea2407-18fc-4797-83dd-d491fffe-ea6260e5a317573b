@@ -10,6 +10,16 @@ Scribe tries to follow [semantic versioning](https://semver.org/), a MAJOR.MINOR
 
 Emojis for the following are chosen based on [gitmoji](https://gitmoji.dev/).
 
+## Unreleased
+
+### ✨ Features
+
+- Language data publication is now an atomic, observable snapshot so the language list, `/api/v1/data/:lang`, `/api/v1/data-version/:lang`, `/api/v1/language-stats`, `/packs/sqlite/list` and the `.sqlite` downloads always reflect one consistent set of languages and versions.
+  - Reads observe either the complete previous snapshot or the complete new snapshot, never a half-updated mix; a failed or cancelled publication rolls back and keeps the previous snapshot fully available.
+  - A new `scribe-publish` command (`make publish`) publishes a release directory of SQLite packs, reusing an identical active publication without creating duplicate entries and cleaning up temporary files and old packs.
+  - Language codes map case-insensitively across the list, data, version, statistics and pack file names, while statistics report the same canonical lowercase code as the language list; unpublished languages return 404 rather than 500 or an empty object.
+  - Existing deployments are upgraded automatically by importing their current `packs/sqlite` files as the first snapshot on startup.
+
 ## Scribe-Server 1.0.0
 
 ### 🚀 Deployment

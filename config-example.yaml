@@ -1,6 +1,7 @@
 # hostPort: 8080
 # fileSystem: "./"
 # contractsDir: "./contracts"
+# catalogDir: "./catalog"
 # database:
 #   user: root
 #   password: "password"

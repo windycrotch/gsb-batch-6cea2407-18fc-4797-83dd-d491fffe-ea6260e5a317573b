@@ -12,8 +12,11 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/scribe-org/scribe-server/api/handlers"
 	"github.com/scribe-org/scribe-server/api/validators"
 	"github.com/scribe-org/scribe-server/database"
+	"github.com/scribe-org/scribe-server/internal/catalog"
+	"github.com/scribe-org/scribe-server/internal/publish"
 	"github.com/spf13/viper"
 
 	swaggerFiles "github.com/swaggo/files"
@@ -29,7 +32,19 @@ var (
 	runServer             = func(r *gin.Engine, addr string) error { return r.Run(addr) }
 	resolveAbsPath        = filepath.Abs
 	fatalf                = log.Fatalf
+
+	// catalogStore is the publication store backing the API and pack endpoints.
+	// It is configured at startup; a nil store makes the pack endpoints fall
+	// back to reading the packs directory directly, as before snapshots existed.
+	catalogStore *catalog.Store
 )
+
+// ConfigureCatalogStore wires a publication store into both the HTTP handlers
+// and the snapshot-aware SQLite pack endpoints.
+func ConfigureCatalogStore(store *catalog.Store) {
+	catalogStore = store
+	handlers.ConfigureCatalog(store)
+}
 
 // HandleRequests sets up and starts the server.
 func HandleRequests() {
@@ -41,6 +56,13 @@ func HandleRequests() {
 		return
 	}
 
+	// Initialize the publication catalog and restore the last active snapshot
+	// so every endpoint starts serving a consistent view immediately. Tests
+	// replace this seam to avoid touching the real filesystem.
+	if err := initCatalog(); err != nil {
+		fatalf("Failed to initialize the publication catalog: %v", err)
+		return
+	}
 	r, err := newRouter()
 	if err != nil {
 		fatalf("Failed to set up the router: %v", err)
@@ -49,6 +71,67 @@ func HandleRequests() {
 
 	// Start the server.
 	startServer(r)
+}
+
+// catalogRoot resolves the directory that stores published snapshots. It
+// defaults to a "catalog" directory next to the served packs root.
+func catalogRoot() (string, error) {
+	configured := viper.GetString("catalogDir")
+	if configured == "" {
+		fileSystem := viper.GetString("fileSystem")
+		if fileSystem == "" {
+			fileSystem = "./packs"
+		}
+		configured = filepath.Join(filepath.Dir(fileSystem), "catalog")
+	}
+
+	absPath, err := resolveAbsPath(configured)
+	if err != nil {
+		return "", err
+	}
+	return absPath, nil
+}
+
+// initCatalog creates the catalog store, loads the persisted snapshot and wires
+// it into both the API handlers and the snapshot-aware pack endpoints. On a
+// first run with no snapshot it imports the legacy packs/sqlite directory so an
+// existing deployment keeps serving its data.
+var initCatalog = func() error {
+	root, err := catalogRoot()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return err
+	}
+
+	store := catalog.NewStore(root)
+	if err := store.Load(); err != nil {
+		return err
+	}
+
+	if store.Current() == nil {
+		legacySQLiteDir := filepath.Join(sqlitePacksDir())
+		if _, err := publish.Bootstrap(store, filepath.Join(root, "work"), legacySQLiteDir); err != nil {
+			return err
+		}
+	}
+
+	ConfigureCatalogStore(store)
+	return nil
+}
+
+// sqlitePacksDir resolves the legacy directory of downloadable SQLite packs.
+func sqlitePacksDir() string {
+	fileSystem := viper.GetString("fileSystem")
+	if fileSystem == "" {
+		fileSystem = "./packs"
+	}
+	absPath, err := resolveAbsPath(filepath.Join(fileSystem, "sqlite"))
+	if err != nil {
+		return filepath.Join(fileSystem, "sqlite")
+	}
+	return absPath
 }
 
 // newRouter creates the Gin router with its middleware, API routes, documentation and static files.
@@ -153,6 +236,17 @@ func setupStaticFiles(r *gin.Engine) {
 		}
 
 		if path == "/sqlite/list" {
+			// Snapshot-aware listing: report exactly the packs of the active
+			// publication so the list can't drift from the downloadable files.
+			if catalogStore != nil {
+				if snapshot, release := catalogStore.Acquire(); snapshot != nil {
+					packFiles := snapshot.PackFiles()
+					release()
+					c.JSON(http.StatusOK, packFiles)
+					return
+				}
+			}
+
 			files, err := os.ReadDir(sqlitePath)
 			if err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "Could not read directory"})
@@ -176,9 +270,45 @@ func setupStaticFiles(r *gin.Engine) {
 				return
 			}
 
-			filePath := filepath.Join(sqlitePath, filename)
+			// When a catalog is configured the file is resolved through the
+			// active snapshot, so a replaced or removed pack can never be served
+			// half-way through a publication. The snapshot is pinned until the
+			// response body has been written.
+			filePath := ""
+			var release func()
+			if catalogStore != nil {
+				var snapshot *catalog.Snapshot
+				snapshot, release = catalogStore.Acquire()
+				if snapshot != nil {
+					code := packLanguageCode(filename)
+					if code == "" {
+						release()
+						c.JSON(http.StatusNotFound, gin.H{"error": "File not found"})
+						return
+					}
+					filePath = snapshot.PackPath(code)
+					if filePath == "" {
+						release()
+						c.JSON(http.StatusNotFound, gin.H{"error": "File not found"})
+						return
+					}
+				} else {
+					release = func() {}
+				}
+			} else {
+				release = func() {}
+			}
+			defer release()
+
+			if filePath == "" {
+				filePath = filepath.Join(sqlitePath, filename)
+			}
+
 			if _, err := os.Stat(filePath); os.IsNotExist(err) {
 				c.JSON(http.StatusNotFound, gin.H{"error": "File not found"})
+				return
+			} else if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "Could not read file"})
 				return
 			}
 			// Set headers to force download.
@@ -218,11 +348,23 @@ func setupStaticFiles(r *gin.Engine) {
 func startServer(r *gin.Engine) {
 	hostPort := fmt.Sprintf(":%s", viper.GetString("hostPort"))
 
-	// Get available languages for startup message.
-	availableLanguages, err := getAvailableLanguages()
-	if err != nil {
-		log.Printf("Warning: Could not fetch available languages: %v", err)
-		availableLanguages = []string{"unknown"}
+	// Prefer the active snapshot's languages so the startup view matches what
+	// every endpoint will serve; fall back to the database query when no
+	// catalog is configured.
+	var availableLanguages []string
+	if catalogStore != nil {
+		if snapshot := catalogStore.Current(); snapshot != nil {
+			availableLanguages = snapshot.CodesList()
+		} else {
+			availableLanguages = []string{}
+		}
+	} else {
+		var err error
+		availableLanguages, err = getAvailableLanguages()
+		if err != nil {
+			log.Printf("Warning: Could not fetch available languages: %v", err)
+			availableLanguages = []string{"unknown"}
+		}
 	}
 
 	// Initialize cached language validation map.

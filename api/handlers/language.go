@@ -15,7 +15,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/scribe-org/scribe-server/api/dbqueries"
 	"github.com/scribe-org/scribe-server/api/validators"
-	"github.com/scribe-org/scribe-server/database"
 	"github.com/scribe-org/scribe-server/internal/constants"
 	"github.com/scribe-org/scribe-server/models"
 	"github.com/spf13/viper"
@@ -24,12 +23,14 @@ import (
 // MARK: Languages Endpoints
 
 // Function variables allow mocking database queries in unit tests.
+// Their defaults read from the active publication snapshot, so every endpoint
+// observes one consistent, immutable publication.
 var (
-	getAvailableLanguages = database.GetAvailableLanguages
-	getLanguageDataTypes  = database.GetLanguageDataTypes
-	getLanguageUpdatedAt  = database.GetLanguageUpdatedAt
-	getLanguageTableData  = dbqueries.GetLanguageTableData
-	getLanguageVersions   = database.GetLanguageVersions
+	getAvailableLanguages = snapshotLanguages
+	getLanguageDataTypes  = snapshotDataTypes
+	getLanguageUpdatedAt  = snapshotUpdatedAt
+	getLanguageTableData  = snapshotTableData
+	getLanguageVersions   = snapshotVersions
 )
 
 // GetAvailableLanguages returns a list of all supported languages and their available data types.
@@ -43,6 +44,23 @@ var (
 // @Failure 500 {object} models.ErrorResponse "Internal server error occurred while fetching languages"
 // @Router /api/v1/languages [get]
 func GetAvailableLanguages(c *gin.Context) {
+	// Serve the immutable snapshot directly when a catalog is configured so the
+	// list can never disagree with the data, version or pack endpoints.
+	snapshot, release := acquireSnapshot()
+	defer release()
+	if snapshot != nil {
+		languageInfos := make([]models.LanguageInfo, 0, len(snapshot.Codes))
+		for _, info := range snapshot.LanguageInfos() {
+			languageInfos = append(languageInfos, models.LanguageInfo{
+				Code:      info.Code,
+				DataTypes: info.DataTypes,
+			})
+		}
+
+		HandleSuccess(c, models.AvailableLanguagesResponse{Languages: languageInfos})
+		return
+	}
+
 	languages, err := getAvailableLanguages()
 	if err != nil {
 		log.Printf("Error fetching available languages: %v", err)
@@ -87,9 +105,42 @@ func GetAvailableLanguages(c *gin.Context) {
 func GetLanguageData(c *gin.Context) {
 	lang := c.Param("lang")
 
-	// Validate language code.
-	if !validators.IsValidLanguageCode(lang) {
+	// Validate language code shape.
+	if !validators.IsWellFormedLanguageCode(lang) {
 		HandleError(c, http.StatusBadRequest, constants.InvalidLanguageCodeError)
+		return
+	}
+
+	// Snapshot path: one immutable publication backs the whole response.
+	snapshot, release := acquireSnapshot()
+	defer release()
+	if snapshot != nil {
+		if !snapshot.HasLanguage(lang) {
+			HandleError(c, http.StatusNotFound, fmt.Sprintf("Language '%s' not supported", lang))
+			return
+		}
+
+		language := snapshot.Language(lang)
+		response := models.LanguageDataResponse{
+			Language: language.Code,
+			Contract: models.Contract{
+				Version:   constants.APIVersion,
+				UpdatedAt: language.UpdatedAt,
+				Fields:    make(map[string]map[string]string),
+			},
+			Data: make(map[string]any),
+		}
+
+		for _, dataType := range language.DataTypes {
+			table, ok := snapshot.Table(lang, dataType)
+			if !ok {
+				continue
+			}
+			response.Contract.Fields[dataType] = table.Schema
+			response.Data[dataType] = table.Rows
+		}
+
+		HandleSuccess(c, response)
 		return
 	}
 
@@ -132,13 +183,6 @@ func GetLanguageData(c *gin.Context) {
 
 	// For each data type, get schema and data.
 	for _, dataType := range dataTypes {
-		// Sanitize inputs before constructing table name.
-		sanitizedLang := validators.SanitizeLanguageCode(lang)
-		if sanitizedLang == "" {
-			log.Printf("Failed to sanitize language code: %s", lang)
-			continue
-		}
-
 		tableData, err := getLanguageTableData(lang, dataType)
 		if err != nil {
 			log.Printf("Error fetching table data for %s/%s: %v", lang, dataType, err)
@@ -175,9 +219,25 @@ func GetLanguageData(c *gin.Context) {
 func GetLanguageVersion(c *gin.Context) {
 	lang := c.Param("lang")
 
-	// Validate language code.
-	if !validators.IsValidLanguageCode(lang) {
+	// Validate language code shape.
+	if !validators.IsWellFormedLanguageCode(lang) {
 		HandleError(c, http.StatusBadRequest, constants.InvalidLanguageCodeError)
+		return
+	}
+
+	// Snapshot path: the version map comes from the same publication as the data.
+	snapshot, release := acquireSnapshot()
+	defer release()
+	if snapshot != nil {
+		if !snapshot.HasLanguage(lang) {
+			HandleError(c, http.StatusNotFound, fmt.Sprintf("Language '%s' not supported", lang))
+			return
+		}
+
+		HandleSuccess(c, models.LanguageVersionResponse{
+			Language: snapshot.Language(lang).Code,
+			Versions: snapshot.Versions(lang),
+		})
 		return
 	}
 
@@ -248,7 +308,7 @@ func GetContracts(c *gin.Context) {
 		return
 	}
 
-	if !validators.IsValidLanguageCode(lang) {
+	if !validators.IsWellFormedLanguageCode(lang) {
 		HandleError(c, http.StatusBadRequest, constants.InvalidLanguageCodeError)
 		return
 	}

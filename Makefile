@@ -1,7 +1,8 @@
-.PHONY: clean build test test-cover check-coverage run fmt tidy install-tools generate generate-api generate-db execute-binary dev docs docs-serve migrate build-migrate update-data install-hooks lint
+.PHONY: clean build test test-cover check-coverage run fmt tidy install-tools generate generate-api generate-db execute-binary dev docs docs-serve migrate build-migrate publish build-publish update-data install-hooks lint
 
 BINARY_NAME=./bin/scribe-server
 MIGRATE_BINARY=./bin/migrate-scribe-data
+PUBLISH_BINARY=./bin/scribe-publish
 
 # Default values
 ENV ?= dev
@@ -133,6 +134,19 @@ build-migrate:
 # Run the migration tool.
 migrate: build-migrate
 	${MIGRATE_BINARY}
+
+# Build the atomic publication tool.
+build-publish:
+	go build -o ${PUBLISH_BINARY} ./cmd/publish
+
+# Atomically publish a release directory of SQLite packs as one snapshot.
+# Usage: make publish ID=2026.12 [SOURCE=./packs/sqlite] [CATALOG=./catalog]
+ID ?=
+SOURCE ?= ./packs/sqlite
+CATALOG ?= ./catalog
+WORK ?= ./catalog-work
+publish: build-publish
+	${PUBLISH_BINARY} -id "${ID}" -source "${SOURCE}" -catalog "${CATALOG}" -work "${WORK}"
 
 # Get data from Scribe-Data.
 update-data:
