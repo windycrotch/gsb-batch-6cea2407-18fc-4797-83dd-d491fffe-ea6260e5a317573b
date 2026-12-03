@@ -272,6 +272,15 @@ func (r *TaskReconciler) ensureTaskLifecycleIsSyncedToWorkflow(ctx context.Conte
 	// resolve Workflow
 	wf, err := r.resolveWorkflowRef(ctx, task)
 	if err != nil {
+		if apierrors.IsNotFound(err) {
+			// The Workflow no longer exists (e.g. it was deleted before garbage collection of its Tasks). Never schedule
+			// new work in this case: fail the Task if it is still active so that no further scheduling actions are taken.
+			if utils.TaskIsActive(task) {
+				task.Status.Phase = enginev1.FailedTaskPhase
+				res.Stop = true
+			}
+			return res, nil
+		}
 		return res, err
 	}
 
@@ -289,9 +298,14 @@ func (r *TaskReconciler) ensureTaskLifecycleIsSyncedToWorkflow(ctx context.Conte
 	if utils.IsInDeletion(wf) {
 		res.Stop = true
 		// we have to delete this Task ourselves as we use blockOwnerDeletion
-		if err := r.Client.Delete(ctx, task, client.Preconditions{UID: &task.UID}); err != nil {
+		if utils.IsInDeletion(task) {
+			// deletion already in progress
+			return res, nil
+		}
+		if err := r.Client.Delete(ctx, task, client.Preconditions{UID: &task.UID}); err != nil && !apierrors.IsNotFound(err) {
 			return res, fmt.Errorf("failed to delete Task: %w", err)
 		}
+		return res, nil
 	}
 
 	// set Workflow and Task label for filtering
@@ -303,47 +317,49 @@ func (r *TaskReconciler) ensureTaskLifecycleIsSyncedToWorkflow(ctx context.Conte
 
 	// check termination status of Workflow
 	if utils.WorkflowHasTerminated(wf) && utils.TaskIsActive(task) {
-		res.Stop = true
-		// fail this Task since Workflow has already terminated
-		// TODO: set reason
+		// fail this Task since Workflow has already terminated. Failing the Task stops all scheduling actions and makes
+		// the Task controller tear down any Job that is still running.
 		task.Status.Phase = enginev1.FailedTaskPhase
+		res.Stop = true
 	}
 
 	return res, nil
 }
 
 func (r *TaskReconciler) ensurePhaseIsSetCorrectly(ctx context.Context, task *enginev1.Task) (Result, error) {
-	res := Result{}
-
 	switch task.Status.Phase {
 	case enginev1.SucceededTaskPhase, enginev1.FailedTaskPhase:
-		// Task has terminated -> no further checks
+		// Task has terminated -> never reactivate it
 		return Result{}, nil
 
 	case enginev1.RunningTaskPhase:
 		if task.Status.JobRef == nil {
+			// Running without a Job cannot happen legitimately and would be reverted below.
 			task.Status.Phase = enginev1.JobPendingTaskPhase
-			res.Stop = true
+			return Result{Stop: true}, nil
 		}
-		fallthrough
+		if task.Status.MediaProcessingEntityRef == nil || task.Status.FunctionRef == nil {
+			task.Status.Phase = enginev1.InitializingTaskPhase
+			return Result{Stop: true}, nil
+		}
+		return Result{}, nil
 
 	case enginev1.JobPendingTaskPhase:
 		if task.Status.MediaProcessingEntityRef == nil || task.Status.FunctionRef == nil {
 			task.Status.Phase = enginev1.InitializingTaskPhase
-			res.Stop = true
+			return Result{Stop: true}, nil
 		}
-		fallthrough
+		return Result{}, nil
 
 	case enginev1.InitializingTaskPhase:
 		// no checks in initial phase
+		return Result{}, nil
 
 	default:
 		// empty or unknown phase -> move to initializing
 		task.Status.Phase = enginev1.InitializingTaskPhase
-		res.Stop = true
+		return Result{Stop: true}, nil
 	}
-
-	return res, nil
 }
 
 func (r *TaskReconciler) ensurePhaseIsSetTo(p enginev1.TaskPhase) EnsureFunc[*enginev1.Task] {
@@ -1087,11 +1103,28 @@ func (r *TaskReconciler) tryForcedJobPodsSync(ctx context.Context, task *enginev
 }
 
 func (r *TaskReconciler) resolveWorkflowRef(ctx context.Context, task *enginev1.Task) (*enginev1.Workflow, error) {
+	key := client.ObjectKey{Namespace: task.Namespace, Name: task.Spec.WorkflowRef.Name}
+
 	wf := &enginev1.Workflow{}
-	if err := r.Client.Get(ctx, client.ObjectKey{Namespace: task.Namespace, Name: task.Spec.WorkflowRef.Name}, wf); err != nil {
+	err := r.Client.Get(ctx, key, wf)
+	if err == nil {
+		return wf, nil
+	}
+	if !apierrors.IsNotFound(err) {
 		return nil, fmt.Errorf("failed to fetch Workflow: %w", err)
 	}
-	return wf, nil
+
+	// The Workflow might not be visible through the cache yet (e.g. right after it was created). Reading directly from the
+	// API server avoids failing Tasks based on a stale cache.
+	if r.APIReader != nil {
+		wf = &enginev1.Workflow{}
+		if err2 := r.APIReader.Get(ctx, key, wf); err2 != nil {
+			return nil, fmt.Errorf("failed to fetch Workflow: %w", err2)
+		}
+		return wf, nil
+	}
+
+	return nil, fmt.Errorf("failed to fetch Workflow: %w", err)
 }
 
 func (r *TaskReconciler) resolveTaskTemplateFunctionRef(ctx context.Context, task *enginev1.Task) (*enginev1.TaskTemplateSpec, error) {
@@ -1318,13 +1351,9 @@ func (r *TaskReconciler) resolveMediaLocation(ctx context.Context, key client.Ob
 	return nil, err
 }
 
-// TODO: set HumanReadable from task template if unset
-// TODO: emit Kubernetes events
-// SetupWithManager sets up the controller with the Manager.
-func (r *TaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	// init TaskReconciler
-	r.readOnlyAPIClient = apiclient.NewReadOnlyClient(r.APIReader, r.Scheme, r.Client.RESTMapper())
-	r.serializer = json.NewSerializerWithOptions(json.DefaultMetaFactory, r.Scheme, r.Scheme, json.SerializerOptions{})
+// initEnsureFuncs configures the ensure functions used during reconciliation. It is kept separate from
+// SetupWithManager so that the reconciliation logic can be exercised without a controller manager (e.g. in tests).
+func (r *TaskReconciler) initEnsureFuncs() {
 	r.ensureFuncs = map[enginev1.TaskPhase][]EnsureFunc[*enginev1.Task]{
 		internalInitTaskPhase: {
 			r.ensureFinalizerIsSet,
@@ -1367,6 +1396,16 @@ func (r *TaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			r.ensureFinalizerIsUnset,
 		},
 	}
+}
+
+// TODO: set HumanReadable from task template if unset
+// TODO: emit Kubernetes events
+// SetupWithManager sets up the controller with the Manager.
+func (r *TaskReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	// init TaskReconciler
+	r.readOnlyAPIClient = apiclient.NewReadOnlyClient(r.APIReader, r.Scheme, r.Client.RESTMapper())
+	r.serializer = json.NewSerializerWithOptions(json.DefaultMetaFactory, r.Scheme, r.Scheme, json.SerializerOptions{})
+	r.initEnsureFuncs()
 
 	return ctrl.NewControllerManagedBy(mgr).
 		Named(TaskControllerName).
