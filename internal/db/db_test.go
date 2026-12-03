@@ -572,3 +572,78 @@ func TestStoreFlowPauseSettings(t *testing.T) {
 		t.Fatalf("unexpected paused map after resume: %+v", all)
 	}
 }
+
+func TestGuardedTerminalTransitionsAndDependencyTree(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "guarded.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+
+	if err := store.CreateRun(ctx, "root-run", "root-flow"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateRunWithParent(ctx, "mid-run", "mid-flow", "", "root-run", "fire_mid"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateRunWithParent(ctx, "leaf-run", "leaf-flow", "", "mid-run", "fire_leaf"); err != nil {
+		t.Fatal(err)
+	}
+
+	// ListDependencyRuns traverses the whole persisted chain, including grandchildren.
+	descendants, err := store.ListDependencyRuns(ctx, "root-run")
+	if err != nil {
+		t.Fatalf("ListDependencyRuns: %v", err)
+	}
+	if len(descendants) != 2 || descendants[0].ID != "mid-run" || descendants[1].ID != "leaf-run" {
+		t.Fatalf("unexpected dependency tree: %+v", descendants)
+	}
+
+	trID, err := store.CreateTaskRunWithMeta(ctx, "leaf-run", "leaf_work", "python", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A kill finalizes the RUNNING record as KILLED.
+	ok, err := store.FinishTaskRunGuarded(ctx, trID, StatusKilled, -1, "killed")
+	if err != nil || !ok {
+		t.Fatalf("expected first guarded transition to apply, ok=%v err=%v", ok, err)
+	}
+
+	// A late ordinary completion must not downgrade KILLED to SUCCESS/FAILED.
+	ok, err = store.FinishTaskRunGuarded(ctx, trID, StatusSuccess, 0, "late success")
+	if err != nil {
+		t.Fatalf("second guarded transition error: %v", err)
+	}
+	if ok {
+		t.Fatalf("guarded transition overwrote an already-terminal task record")
+	}
+	tasks, _ := store.ListTaskRuns(ctx, "leaf-run")
+	if len(tasks) != 1 || tasks[0].Status != StatusKilled || !strings.Contains(tasks[0].Logs.String, "killed") {
+		t.Fatalf("terminal task record was overwritten: %+v", tasks)
+	}
+
+	// Incremental log flushes are ignored once the task is terminal.
+	if updated, err := store.UpdateTaskRunLogsIfRunning(ctx, trID, "post-kill success log"); err != nil || updated {
+		t.Fatalf("UpdateTaskRunLogsIfRunning on terminal task: updated=%v err=%v", updated, err)
+	}
+	tasks, _ = store.ListTaskRuns(ctx, "leaf-run")
+	if strings.Contains(tasks[0].Logs.String, "post-kill success log") {
+		t.Fatalf("terminal task logs were overwritten: %q", tasks[0].Logs.String)
+	}
+
+	// The same guard applies to runs.
+	ok, err = store.FinishRunGuarded(ctx, "leaf-run", StatusKilled)
+	if err != nil || !ok {
+		t.Fatalf("expected guarded run transition, ok=%v err=%v", ok, err)
+	}
+	ok, err = store.FinishRunGuarded(ctx, "leaf-run", StatusSuccess)
+	if err != nil || ok {
+		t.Fatalf("guarded run transition downgraded a terminal run, ok=%v err=%v", ok, err)
+	}
+	rec, _ := store.GetRun(ctx, "leaf-run")
+	if rec.Status != StatusKilled {
+		t.Fatalf("run status downgraded to %s", rec.Status)
+	}
+}

@@ -385,10 +385,18 @@ func (s *Server) handleExecutionDetailPartial(w http.ResponseWriter, r *http.Req
 	s.renderPartial(w, "execution_detail_content", data)
 }
 
+// killRunByID terminates the run tree rooted at runID and returns the HTTP status for the
+// outcome. A run that does not exist is 404; a run that exists but is no longer active is
+// 409 Conflict with a clear "not active" message. Termination never falls back to a
+// same-named run or a different row: the exact run ID is always the target.
 func (s *Server) killRunByID(ctx context.Context, runID, actor, source, details string) (int, error) {
 	kr, ok := s.runner.(KillableFlowRunner)
 	if !ok {
 		return http.StatusServiceUnavailable, fmt.Errorf("execution killer is not configured")
+	}
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return http.StatusBadRequest, fmt.Errorf("execution id is required")
 	}
 
 	if _, err := s.store.GetRun(ctx, runID); err != nil {
@@ -399,12 +407,13 @@ func (s *Server) killRunByID(ctx context.Context, runID, actor, source, details 
 	}
 
 	err := kr.Kill(runID)
-	if err != nil && !errors.Is(err, engine.ErrRunNotActive) {
+	if errors.Is(err, engine.ErrRunNotActive) {
+		return http.StatusConflict, fmt.Errorf("execution %q is not an active run: %v", runID, err)
+	}
+	if err != nil {
 		return http.StatusInternalServerError, fmt.Errorf("kill run %q: %v", runID, err)
 	}
-	if err == nil {
-		_ = s.store.RecordAudit(ctx, actor, "FLOW_KILL", runID, source, details)
-	}
+	_ = s.store.RecordAudit(ctx, actor, "FLOW_KILL", runID, source, details)
 	return http.StatusOK, nil
 }
 

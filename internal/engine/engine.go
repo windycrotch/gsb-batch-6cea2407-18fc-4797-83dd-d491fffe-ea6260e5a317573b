@@ -26,6 +26,7 @@ const (
 	scriptsDirName       = ".scripts"
 	logFlushInterval     = 250 * time.Millisecond
 	maxSubflowDepth      = 10
+	killedMarker         = "[freud] Execution killed by user"
 )
 
 var (
@@ -60,6 +61,15 @@ type Engine struct {
 	outMu      sync.Mutex
 	runsMu     sync.Mutex
 	activeRuns map[string]*activeRun
+	// killedRoots remembers run IDs that received a Kill, so a subflow that registers
+	// after the kill (including through an already-unregistered intermediate parent)
+	// still observes a terminated ancestor.
+	killedRoots map[string]bool
+
+	// postPrepareHook, when set (tests only), runs between run-record creation and
+	// active registration to deterministically exercise the Kill/registration race.
+	postPrepareHook func(runID string)
+	runHookMu       sync.Mutex
 }
 
 type activeRun struct {
@@ -146,6 +156,7 @@ func New(store *db.Store, taskRunner TaskRunner, workspacesBase string) *Engine 
 		out:            os.Stdout,
 		errOut:         os.Stderr,
 		activeRuns:     make(map[string]*activeRun),
+		killedRoots:    make(map[string]bool),
 	}
 }
 
@@ -217,7 +228,14 @@ func (e *Engine) Wait() {
 	e.wg.Wait()
 }
 
-// Kill cancels a currently active workflow run and any active child subflows it spawned.
+// Kill cancels a currently active workflow run and every run derived from it.
+//
+// Termination is an atomic operation over the whole run tree: the in-memory active-run
+// registry is walked to cancel contexts promptly, and the persisted runs.parent_run_id
+// chain is walked as well so async subflows whose intermediate parent has already finished
+// are still reached. Runs that are not in the active registry but are still persisted as
+// RUNNING beneath this root are cancelled via the run context registry and marked KILLED
+// directly, so no descendant can keep writing SUCCESS logs after the parent is terminated.
 func (e *Engine) Kill(runID string) error {
 	e.runsMu.Lock()
 	root, ok := e.activeRuns[runID]
@@ -226,6 +244,9 @@ func (e *Engine) Kill(runID string) error {
 		return fmt.Errorf("%w: %s", ErrRunNotActive, runID)
 	}
 
+	// Phase 1 (under the lock, memory only): mark the whole in-memory subtree killed and
+	// collect cancellation funcs. A concurrent registerActiveRun either sees killed=true
+	// (and cancels itself) or is later reached by the tombstone check below.
 	var cancels []context.CancelFunc
 	visited := make(map[string]bool)
 	var collect func(id string, ar *activeRun)
@@ -245,12 +266,77 @@ func (e *Engine) Kill(runID string) error {
 		}
 	}
 	collect(runID, root)
+	e.killedRoots[runID] = true
 	e.runsMu.Unlock()
 
 	for _, cancel := range cancels {
 		cancel()
 	}
+
+	// Phase 2 (outside the lock): reconcile against the persisted tree. Descendants that
+	// are active but were not linked in memory (their intermediate parent already finished)
+	// are cancelled too; descendants whose goroutine is already gone are forced terminal.
+	runsCtx, runsCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	dbDescendants, dbErr := e.store.ListDependencyRuns(runsCtx, runID)
+	runsCancel()
+	if dbErr == nil {
+		e.runsMu.Lock()
+		for _, desc := range dbDescendants {
+			e.killedRoots[desc.ID] = true
+			if ar, exists := e.activeRuns[desc.ID]; exists && !visited[desc.ID] {
+				collect(desc.ID, ar)
+			}
+		}
+		e.runsMu.Unlock()
+		for _, cancel := range cancels {
+			cancel()
+		}
+		// A descendant whose goroutine is gone (intermediate parent already finished) cannot
+		// finalize itself; force its persisted rows terminal here.
+		for _, desc := range dbDescendants {
+			e.killPersistedRun(desc.ID)
+		}
+	}
+	e.killPersistedRun(runID)
 	return nil
+}
+
+// killPersistedRun forces a still-RUNNING persisted run and its RUNNING task rows to KILLED.
+func (e *Engine) killPersistedRun(runID string) {
+	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if tasks, err := e.store.ListTaskRuns(dbCtx, runID); err == nil {
+		for _, tr := range tasks {
+			if tr.Status == db.StatusRunning {
+				_, _ = e.store.FinishTaskRunGuarded(dbCtx, tr.ID, db.StatusKilled, -1, e.killedLog(tr.Logs.String))
+			}
+		}
+	}
+	_, _ = e.store.FinishRunGuarded(dbCtx, runID, db.StatusKilled)
+}
+
+// getRunStatus reads the persisted status of a run, used to decide whether a concurrent
+// kill already settled a run before it recorded SUCCESS.
+func (e *Engine) getRunStatus(runID string) (string, error) {
+	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rec, err := e.store.GetRun(dbCtx, runID)
+	if err != nil {
+		return "", err
+	}
+	return rec.Status, nil
+}
+
+// killedLog appends the standard cancellation marker when a task log does not already have it.
+func (e *Engine) killedLog(logs string) string {
+	if strings.Contains(logs, killedMarker) {
+		return logs
+	}
+	var builder strings.Builder
+	builder.WriteString(logs)
+	appendLogLine(&builder, killedMarker)
+	return builder.String()
 }
 
 func (e *Engine) registerActiveRun(runID, parentRunID string, cancel context.CancelFunc) {
@@ -258,9 +344,15 @@ func (e *Engine) registerActiveRun(runID, parentRunID string, cancel context.Can
 	ar := &activeRun{cancel: cancel}
 	e.activeRuns[runID] = ar
 	shouldCancelNow := false
+	if e.killedRoots[runID] || (parentRunID != "" && e.killedRoots[parentRunID]) {
+		ar.killed = true
+		shouldCancelNow = true
+	}
+	parentTracked := false
 	if parentRunID != "" {
 		if parent, ok := e.activeRuns[parentRunID]; ok {
 			parent.children = append(parent.children, runID)
+			parentTracked = true
 			if parent.killed {
 				ar.killed = true
 				shouldCancelNow = true
@@ -268,6 +360,21 @@ func (e *Engine) registerActiveRun(runID, parentRunID string, cancel context.Can
 		}
 	}
 	e.runsMu.Unlock()
+
+	// The parent may have already finished and unregistered before this child registered.
+	// If it (or any ancestor) settled as KILLED, this late secondary subflow must not run.
+	if !shouldCancelNow && parentRunID != "" && !parentTracked {
+		dbCtx, cancelDB := context.WithTimeout(context.Background(), 5*time.Second)
+		parentRec, err := e.store.GetRun(dbCtx, parentRunID)
+		cancelDB()
+		if err == nil && parentRec.Status == db.StatusKilled {
+			e.runsMu.Lock()
+			ar.killed = true
+			e.killedRoots[runID] = true
+			e.runsMu.Unlock()
+			shouldCancelNow = true
+		}
+	}
 
 	if shouldCancelNow && cancel != nil {
 		cancel()
@@ -343,6 +450,19 @@ func (e *Engine) startAsyncWithOptions(ctx context.Context, wf *workflow.Workflo
 	runCtx, cancel := context.WithCancel(ctx)
 	e.registerActiveRun(runID, opts.parentRunID, cancel)
 
+	// The run record is written before registration. If Kill arrived in that window it
+	// already marked the parent tombstone, but this run's own row was not part of the
+	// persisted snapshot; finalize it now so it cannot linger as RUNNING.
+	if opts.parentRunID != "" && e.isKilled(opts.parentRunID) {
+		e.killPersistedRun(runID)
+	}
+	e.runHookMu.Lock()
+	hook := e.postPrepareHook
+	e.runHookMu.Unlock()
+	if hook != nil {
+		hook(runID)
+	}
+
 	doneCh := make(chan error, 1)
 	go func() {
 		defer cancel()
@@ -380,6 +500,7 @@ func (e *Engine) prepareRun(ctx context.Context, wf *workflow.Workflow, opts run
 
 func (e *Engine) finishCanceledRun(runID, workflowName string, ctxErr error) error {
 	if e.isKilled(runID) {
+		e.killPersistedRun(runID)
 		c := e.outColor()
 		e.markRunStatus(runID, db.StatusKilled)
 		e.logOut("%s Workflow %s %s %s\n",

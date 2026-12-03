@@ -540,20 +540,28 @@ func nullString(v string) sql.NullString {
 
 // FinishRun updates the final status and completion timestamp of a workflow run.
 func (s *Store) FinishRun(ctx context.Context, runID, status string) error {
+	_, err := s.FinishRunGuarded(ctx, runID, status)
+	return err
+}
+
+// FinishRunGuarded transitions a run from RUNNING to status, returning false when the run
+// was already in a terminal state (or does not exist). The conditional update keeps a
+// kill racing with normal completion from clobbering an already-final status.
+func (s *Store) FinishRunGuarded(ctx context.Context, runID, status string) (bool, error) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	res, err := s.db.ExecContext(
 		ctx,
-		s.rebind(`UPDATE runs SET status = ?, finished_at = ? WHERE id = ?`),
-		status, now, runID,
+		s.rebind(`UPDATE runs SET status = ?, finished_at = ? WHERE id = ? AND status = ?`),
+		status, now, runID, StatusRunning,
 	)
 	if err != nil {
-		return fmt.Errorf("update run %q: %w", runID, err)
+		return false, fmt.Errorf("update run %q: %w", runID, err)
 	}
 	rows, err := res.RowsAffected()
-	if err == nil && rows == 0 {
-		return fmt.Errorf("run %q not found", runID)
+	if err != nil {
+		return false, nil
 	}
-	return nil
+	return rows > 0, nil
 }
 
 // CreateTaskRun inserts a new task execution record in RUNNING state and returns its ID.
@@ -610,20 +618,90 @@ func (s *Store) UpdateTaskRunLogs(ctx context.Context, taskRunID int64, logs str
 
 // FinishTaskRun records the final status, exit code, logs, and completion time of a task run.
 func (s *Store) FinishTaskRun(ctx context.Context, taskRunID int64, status string, exitCode int64, logs string) error {
+	_, err := s.FinishTaskRunGuarded(ctx, taskRunID, status, exitCode, logs)
+	return err
+}
+
+// FinishTaskRunGuarded transitions a task run from RUNNING to status, returning false when the
+// task run was already terminal (or does not exist). Terminal KILLED records are never
+// downgraded to FAILED by a later cancellation path.
+func (s *Store) FinishTaskRunGuarded(ctx context.Context, taskRunID int64, status string, exitCode int64, logs string) (bool, error) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	res, err := s.db.ExecContext(
 		ctx,
-		s.rebind(`UPDATE task_runs SET status = ?, exit_code = ?, logs = ?, finished_at = ? WHERE id = ?`),
-		status, exitCode, logs, now, taskRunID,
+		s.rebind(`UPDATE task_runs SET status = ?, exit_code = ?, logs = ?, finished_at = ? WHERE id = ? AND status = ?`),
+		status, exitCode, logs, now, taskRunID, StatusRunning,
 	)
 	if err != nil {
-		return fmt.Errorf("update task run %d: %w", taskRunID, err)
+		return false, fmt.Errorf("update task run %d: %w", taskRunID, err)
 	}
 	rows, err := res.RowsAffected()
-	if err == nil && rows == 0 {
-		return fmt.Errorf("task run %d not found", taskRunID)
+	if err != nil {
+		return false, nil
+	}
+	return rows > 0, nil
+}
+
+// UpdateTaskRunLogsIfRunning persists incremental logs only while the task run is still RUNNING,
+// so a late log flush cannot rewrite the logs of an already-terminal record. It reports whether
+// the record was still RUNNING (and therefore updated).
+func (s *Store) UpdateTaskRunLogsIfRunning(ctx context.Context, taskRunID int64, logs string) (bool, error) {
+	res, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE task_runs SET logs = ? WHERE id = ? AND status = ?`),
+		logs, taskRunID, StatusRunning,
+	)
+	if err != nil {
+		return false, fmt.Errorf("update task run %d logs: %w", taskRunID, err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, nil
+	}
+	return rows > 0, nil
+}
+
+// UpdateTaskRunKilledLogs replaces the logs of a task run only when it is already KILLED.
+// It lets an execution goroutine that was pre-finalized by Kill attach its richer final
+// output without being able to change the terminal status.
+func (s *Store) UpdateTaskRunKilledLogs(ctx context.Context, taskRunID int64, logs string) error {
+	_, err := s.db.ExecContext(
+		ctx,
+		s.rebind(`UPDATE task_runs SET logs = ? WHERE id = ? AND status = ?`),
+		logs, taskRunID, StatusKilled,
+	)
+	if err != nil {
+		return fmt.Errorf("update killed task run %d logs: %w", taskRunID, err)
 	}
 	return nil
+}
+
+// ListDependencyRuns returns every run that descends from rootRunID through the runs.parent_run_id
+// chain, ordered by creation. It is used to terminate or repair a whole run tree consistently,
+// including async subflows whose intermediate parents may already have finished.
+func (s *Store) ListDependencyRuns(ctx context.Context, rootRunID string) ([]RunRecord, error) {
+	var records []RunRecord
+	visited := map[string]bool{rootRunID: true}
+	queue := []string{rootRunID}
+
+	for len(queue) > 0 {
+		parentID := queue[0]
+		queue = queue[1:]
+
+		children, err := s.ListChildRuns(ctx, parentID)
+		if err != nil {
+			return nil, err
+		}
+		for _, child := range children {
+			if visited[child.ID] {
+				continue
+			}
+			visited[child.ID] = true
+			records = append(records, child)
+			queue = append(queue, child.ID)
+		}
+	}
+	return records, nil
 }
 
 // GetRun retrieves a run record by ID.

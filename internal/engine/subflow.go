@@ -160,7 +160,7 @@ func (e *Engine) recordSkippedTask(ctx context.Context, runID string, task workf
 	if reason != "" {
 		msg += ": " + reason
 	}
-	if err := e.store.FinishTaskRun(dbCtx, taskRunID, db.StatusSkipped, 0, msg); err != nil {
+	if _, err := e.store.FinishTaskRunGuarded(dbCtx, taskRunID, db.StatusSkipped, 0, msg); err != nil {
 		return fmt.Errorf("finish skipped task %q: %w", task.ID, err)
 	}
 	return nil
@@ -169,17 +169,31 @@ func (e *Engine) recordSkippedTask(ctx context.Context, runID string, task workf
 func (e *Engine) updateTaskLogs(taskRunID int64, logs string) {
 	dbCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_ = e.store.UpdateTaskRunLogs(dbCtx, taskRunID, logs)
+	// Never overwrite logs of a record that has already reached a terminal state, except
+	// to enrich an already-KILLED record with its final in-memory output (status unchanged).
+	updated, err := e.store.UpdateTaskRunLogsIfRunning(dbCtx, taskRunID, logs)
+	if err != nil || !updated {
+		_ = e.store.UpdateTaskRunKilledLogs(dbCtx, taskRunID, logs)
+	}
 }
 
 func (e *Engine) markTaskFinished(taskRunID int64, status string, exitCode int64, logs string) {
 	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := e.store.FinishTaskRun(dbCtx, taskRunID, status, exitCode, logs); err != nil {
+	// Guarded transition: a task run that Kill already finalized as KILLED must not be
+	// downgraded to FAILED or rewritten to SUCCESS by a late-completing goroutine. When the
+	// task itself reports KILLED, its richer in-memory logs may still be attached to the
+	// already-KILLED record without changing the status.
+	_, err := e.store.FinishTaskRunGuarded(dbCtx, taskRunID, status, exitCode, logs)
+	if err != nil {
 		ec := e.errColor()
 		e.logErr("%s %s: failed to persist task_run %d status: %v\n",
 			term.Tag(ec, "engine"), term.Status(ec, "Warning"), taskRunID, err)
+		return
+	}
+	if status == db.StatusKilled && strings.Contains(logs, killedMarker) {
+		_ = e.store.UpdateTaskRunKilledLogs(dbCtx, taskRunID, logs)
 	}
 }
 
@@ -191,7 +205,7 @@ func (e *Engine) markRunStatus(runID, status string) {
 	dbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := e.store.FinishRun(dbCtx, runID, status); err != nil {
+	if _, err := e.store.FinishRunGuarded(dbCtx, runID, status); err != nil {
 		ec := e.errColor()
 		e.logErr("%s %s: failed to persist run %s %s status: %v\n",
 			term.Tag(ec, "engine"), term.Status(ec, "Warning"), runID, status, err)

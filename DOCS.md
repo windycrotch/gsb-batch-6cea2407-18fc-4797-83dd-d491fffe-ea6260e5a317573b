@@ -32,7 +32,7 @@ Freud compiles to a single pure-Go binary (`CGO_ENABLED=0`) with embedded Web UI
 ```text
 .
 ├── main.go                 # CLI entrypoint (`run`, `tui`, `dream`, `mcp`, `cache`)
-├── flows/                  # Workflow YAML definitions (`etl-example.yaml`, `workspace-audit.yaml`, `full-pipeline.yaml`, `kill-demo.yaml`)
+├── flows/                  # Workflow YAML definitions (`etl-example.yaml`, `workspace-audit.yaml`, `full-pipeline.yaml`, `kill-demo.yaml`, `kill-tree-demo.yaml`)
 ├── includes/               # Shared helper files mounted read-only at `/includes`
 ├── go.mod
 ├── go.sum
@@ -220,6 +220,25 @@ vacuum_sqlite = false
    - Orchestrates `etl-example` and `workspace-audit` sequentially via `flow:` subflow tasks (passing an `env:` override) followed by a final summary step.
 4. **[`flows/kill-demo.yaml`](flows/kill-demo.yaml)**:
    - Long-running demonstration flow useful for testing execution cancellation (`Kill`) in UI, TUI, API, or MCP.
+5. **[`flows/kill-tree-demo.yaml`](flows/kill-tree-demo.yaml)** + **[`flows/kill-tree-child.yaml`](flows/kill-tree-child.yaml)**:
+   - Parent flow dispatches an async (`wait: false`) subflow and then keeps running. Killing the parent run demonstrates whole-tree termination: the async child stops and both runs settle as `KILLED`.
+
+### Reproducing whole-tree termination locally
+
+1. Start the UI: `./freud dream flows/`.
+2. Open `/flows`, run `kill-tree-demo`, then open the parent execution at `/executions/{run_id}`.
+3. While `parent_long_task` is ticking, click **Kill Run**, or call the API:
+   ```bash
+   curl -s -X POST -H "Authorization: Bearer $FREUD_TOKEN" \
+     "http://localhost:4321/api/v1/executions/$RUN_ID/kill" | jq
+   ```
+4. Refresh the parent detail page: both the parent run and its `kill-tree-child` child run show `KILLED`; `child_long_task` stops ticking, and its logs contain `[freud] Execution killed by user`.
+5. Terminate a finished/unknown run to confirm `409` (not active) and `404` (missing):
+   ```bash
+   curl -s -o /dev/null -w '%{http_code}\n' -X POST \
+     -H "Authorization: Bearer $FREUD_TOKEN" \
+     "http://localhost:4321/api/v1/executions/$RUN_ID/kill" # second call -> 409
+   ```
 
 ---
 
@@ -372,7 +391,7 @@ curl -s -H "Authorization: Bearer $FREUD_TOKEN" http://localhost:4321/api/v1/flo
 | `DELETE` | `/api/v1/includes/{path}` | **Admin + `write`** | Delete shared file from `includes/` (requires `agent_madness=true`, Git sync off) |
 | `GET` | `/api/v1/executions` | `read` | Stats + paginated runs (`?status=RUNNING\|SUCCESS\|FAILED\|KILLED&q=&limit=50&offset=0`) |
 | `GET` | `/api/v1/executions/{id}` | `read` | Run metadata, child subflow runs, and task runs (`?tail_lines=100` optional) |
-| `POST` | `/api/v1/executions/{id}/kill` | `run` | Terminate an active run and record `KILLED` |
+| `POST` | `/api/v1/executions/{id}/kill` | `run` | Terminate a run and its whole subflow tree (records `KILLED`); `409` when the run is not active, `404` when it does not exist |
 | `GET` | `/api/v1/audit` | `read` | Paginated audit log (`?action=FLOW_RUN&q=&limit=100&offset=0`) |
 | `GET` | `/api/v1/users` | `read` | List registered users (no password hashes) |
 | `POST` | `/api/v1/users` | **Admin + `write`** | Create user (`{"username","password","is_admin"}`) |
@@ -437,7 +456,7 @@ Freud embeds a zero-dependency **MCP JSON-RPC 2.0 server** supporting both **loc
   - `set_flow_paused` (`{file, paused}`) — pause or resume automatic cron scheduling for a flow while leaving manual runs enabled (`run` scope)
   - `list_executions` (`{status?, q?, limit?, offset?}`) — paginated execution history and aggregate stats
   - `get_execution` (`{run_id, tail_lines?}`) — run details, `triggered_by`, child subflows, and task logs (optionally tailed)
-  - `kill_execution` (`{run_id}`) — cancel an active `RUNNING` execution (`run` scope)
+  - `kill_execution` (`{run_id}`) — cancel an active execution and its entire subflow tree (`run` scope; errors when the run is not active)
   - `list_audit_logs` (`{action?, q?, limit?, offset?}`) — paginated activity audit log
   - `sync_flows` (`{}`) — trigger Git sync immediately (`run` scope)
 - **Resources**:

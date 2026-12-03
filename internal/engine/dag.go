@@ -350,7 +350,11 @@ func (d *dagExecution) executeTaskWithRetries(task, execTask workflow.Task) (dag
 	c := d.engine.outColor()
 	d.logTaskStart(c, task)
 
-	taskRunID, err := d.engine.store.CreateTaskRunWithMeta(d.ctx, d.runID, task.ID, task.Runtime, task.Image)
+	// Use a short-lived detached context: if the run is cancelled concurrently the INSERT
+	// must still be attempted so the row either exists (and is finalized KILLED) or not at all.
+	createCtx, createCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	taskRunID, err := d.engine.store.CreateTaskRunWithMeta(createCtx, d.runID, task.ID, task.Runtime, task.Image)
+	createCancel()
 	if err != nil {
 		if d.engine.isKilled(d.runID) {
 			return dagAborted, -1, ErrRunKilled
@@ -399,13 +403,13 @@ func (d *dagExecution) executeTaskWithRetries(task, execTask workflow.Task) (dag
 		lastExitCode = exitCode
 
 		if d.engine.isKilled(d.runID) {
-			appendLogLine(&combinedLogs, "[freud] Execution killed by user")
+			appendLogLine(&combinedLogs, killedMarker)
 			d.engine.markTaskFinished(taskRunID, db.StatusKilled, exitCode, combinedLogs.String())
 			d.engine.logOut("%s Task %s %s\n", term.Tag(c, "engine"), term.Key(c, fmt.Sprintf("%q", task.ID)), term.Status(c, "KILLED"))
 			return dagAborted, exitCode, ErrRunKilled
 		}
 
-		if runErr == nil && exitCode == 0 {
+		if runErr == nil && exitCode == 0 && !d.engine.isKilled(d.runID) && d.ctx.Err() == nil {
 			d.engine.markTaskFinished(taskRunID, db.StatusSuccess, exitCode, combinedLogs.String())
 			d.engine.logOut("%s Task %s %s %s\n",
 				term.Tag(c, "engine"),
@@ -460,7 +464,7 @@ func (d *dagExecution) waitRetryDelay(
 		case <-d.ctx.Done():
 			timer.Stop()
 			if d.engine.isKilled(d.runID) {
-				appendLogLine(combinedLogs, "[freud] Execution killed by user")
+				appendLogLine(combinedLogs, killedMarker)
 				d.engine.markTaskFinished(taskRunID, db.StatusKilled, lastExitCode, combinedLogs.String())
 				return dagAborted, lastExitCode, ErrRunKilled, true
 			}
@@ -509,11 +513,23 @@ func (d *dagExecution) finalizeRun() error {
 		return err
 	}
 
-	if err := d.engine.store.FinishRun(d.ctx, d.runID, db.StatusSuccess); err != nil {
+	finishCtx, finishCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	finished, err := d.engine.store.FinishRunGuarded(finishCtx, d.runID, db.StatusSuccess)
+	finishCancel()
+	if err != nil {
 		if d.engine.isKilled(d.runID) {
 			return d.engine.finishCanceledRun(d.runID, d.wf.Name, d.ctx.Err())
 		}
 		return fmt.Errorf("record workflow run completion: %w", err)
+	}
+	if !finished {
+		// A concurrent Kill (or another terminal transition) already settled this run.
+		if d.engine.isKilled(d.runID) {
+			return d.engine.finishCanceledRun(d.runID, d.wf.Name, d.ctx.Err())
+		}
+		if rec, recErr := d.engine.getRunStatus(d.runID); recErr == nil && rec != db.StatusSuccess {
+			return d.engine.finishCanceledRun(d.runID, d.wf.Name, d.ctx.Err())
+		}
 	}
 
 	c := d.engine.outColor()

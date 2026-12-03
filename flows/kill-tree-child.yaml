@@ -1,0 +1,11 @@
+name: kill-tree-child
+tasks:
+  - id: child_long_task
+    image: alpine:3.20
+    script: |
+      echo "[kill-tree-child] Async child running. It must stop when the parent run is killed."
+      for i in $(seq 1 30); do
+        echo "[kill-tree-child] Child tick $i / 30"
+        sleep 1
+      done
+      echo "[kill-tree-child] Child finished (should not happen after a parent kill)."

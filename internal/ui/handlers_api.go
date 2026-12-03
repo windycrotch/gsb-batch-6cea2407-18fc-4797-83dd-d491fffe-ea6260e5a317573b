@@ -359,14 +359,16 @@ func (s *Server) handleAPIKillExecution(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, code, err.Error())
 		return
 	}
+	// Termination returns once the whole run tree has been settled; report the persisted
+	// status of the targeted run rather than assuming KILLED.
 	runRec, err := s.store.GetRun(r.Context(), runID)
-	status := db.StatusKilled
-	if err == nil {
-		status = runRec.Status
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, fmt.Sprintf("execution %q status unavailable: %v", runID, err))
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"run_id": runID,
-		"status": status,
+		"status": runRec.Status,
 	})
 }
 

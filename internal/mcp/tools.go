@@ -513,20 +513,20 @@ func (s *Server) toolKillExecution(ctx context.Context, raw json.RawMessage) (an
 	}
 
 	err = kr.Kill(runID)
-	if err != nil && !errors.Is(err, engine.ErrRunNotActive) {
+	if errors.Is(err, engine.ErrRunNotActive) {
+		return nil, fmt.Errorf("execution %q is not an active run: %w", runID, err)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("kill run %q: %w", runID, err)
 	}
-	if err == nil {
-		_ = s.store.RecordAudit(ctx, actor.Username, "FLOW_KILL", runID, "mcp", actor.Details)
-	}
+	_ = s.store.RecordAudit(ctx, actor.Username, "FLOW_KILL", runID, "mcp", actor.Details)
 	runRec, getErr := s.store.GetRun(ctx, runID)
-	status := db.StatusKilled
-	if getErr == nil {
-		status = runRec.Status
+	if getErr != nil {
+		return nil, fmt.Errorf("execution %q status unavailable: %w", runID, getErr)
 	}
 	return map[string]any{
 		"run_id": runID,
-		"status": status,
+		"status": runRec.Status,
 	}, nil
 }
 

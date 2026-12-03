@@ -1,0 +1,19 @@
+name: kill-tree-demo
+tasks:
+  # An async (fire-and-forget) child subflow is dispatched here and keeps running.
+  - id: dispatch_async_child
+    flow: kill-tree-child
+    wait: false
+
+  # The parent keeps a task running so the whole tree is still alive when you kill it.
+  - id: parent_long_task
+    image: alpine:3.20
+    depends_on:
+      - dispatch_async_child
+    script: |
+      echo "[kill-tree-demo] Parent running. Kill this run now to stop the whole tree."
+      for i in $(seq 1 30); do
+        echo "[kill-tree-demo] Parent tick $i / 30"
+        sleep 1
+      done
+      echo "[kill-tree-demo] Parent finished (kill this run earlier to test termination)."
