@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -89,6 +90,16 @@ func NewAsciicastV3Recorder(path string) *AsciicastV3Recorder {
 		path:    path,
 		tmpPath: path + ".tmp",
 	}
+}
+
+// Path returns the final path of the recording.
+func (r *AsciicastV3Recorder) Path() string {
+	return r.path
+}
+
+// TmpPath returns the temporary path of the recording while it is being written.
+func (r *AsciicastV3Recorder) TmpPath() string {
+	return r.tmpPath
 }
 
 func (r *AsciicastV3Recorder) WriteHeader(header *AsciicastV3Header) error {
@@ -302,7 +313,58 @@ func (r *AsciicastV3Recorder) Close() error {
 	if err := errors.Join(wErr, fErr); err != nil {
 		return err
 	}
-	return os.Rename(r.tmpPath, r.path)
+	_, err := Finalize(r.tmpPath, r.path)
+	return err
+}
+
+// Finalize renames a temporary recording to its final path, making it a
+// formal recording. An existing file at the final path is never overwritten:
+// a unique "~N" suffix is inserted before the node suffix (or the extension)
+// instead, so a previous recording of the same session is preserved. It
+// returns the actual final path used.
+func Finalize(tmpPath, finalPath string) (string, error) {
+	if _, err := os.Lstat(finalPath); err != nil {
+		// The final path does not exist (or cannot be stat'ed), try it directly
+		if err := os.Rename(tmpPath, finalPath); err != nil {
+			return "", err
+		}
+		return finalPath, nil
+	}
+	for n := 1; n < 1000; n++ {
+		candidate := uniqueRecordingPath(finalPath, n)
+		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
+			if err := os.Rename(tmpPath, candidate); err != nil {
+				return "", err
+			}
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("failed to find a unique final path for %q", finalPath)
+}
+
+// uniqueRecordingPath derives a non-conflicting variant of a recording path
+// by inserting a "~N" marker into the file name. The marker is placed before
+// the node suffix (the second "-" component) when present, so the resulting
+// name still matches the per-node recording name pattern used by the cleanup
+// logic.
+func uniqueRecordingPath(path string, n int) string {
+	dir, base := filepath.Split(path)
+
+	stem, suffix := base, ""
+	if s, ok := strings.CutSuffix(base, ".cast.gz"); ok {
+		stem, suffix = s, ".cast.gz"
+	} else if ext := filepath.Ext(base); ext != "" {
+		stem, suffix = strings.TrimSuffix(base, ext), ext
+	}
+
+	insertAt := len(stem)
+	if i := strings.IndexByte(stem, '-'); i >= 0 {
+		if j := strings.IndexByte(stem[i+1:], '-'); j >= 0 {
+			insertAt = i + 1 + j
+		}
+	}
+
+	return dir + stem[:insertAt] + "~" + strconv.Itoa(n) + stem[insertAt:] + suffix
 }
 
 func (r *AsciicastV3Recorder) scheduleFlush() {

@@ -70,11 +70,14 @@ type Server struct {
 	rateLimit            *ratelimit.RateLimit
 	recordingsMaxPercent float64
 	recordingsMaxBytes   int64
+	recorders            sync.Map
 	metrics              *metrics.Metrics
 	ctx                  context.Context
 	cancel               context.CancelFunc
 	done                 chan struct{}
 	wg                   sync.WaitGroup
+	stopOnce             sync.Once
+	stopErr              error
 }
 
 type authDenyReason string
@@ -109,7 +112,54 @@ type authRequest struct {
 
 type authConnection struct {
 	authRequest
+	mu         sync.RWMutex
 	pubKeyOpts *authkeys.AuthorizedKeyOptions
+	recorders  map[*recorder.AsciicastV3Recorder]struct{}
+}
+
+func (ac *authConnection) getPubKeyOpts() *authkeys.AuthorizedKeyOptions {
+	ac.mu.RLock()
+	defer ac.mu.RUnlock()
+	return ac.pubKeyOpts
+}
+
+func (ac *authConnection) setPubKeyOpts(pubKeyOpts *authkeys.AuthorizedKeyOptions) {
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	ac.pubKeyOpts = pubKeyOpts
+}
+
+func (ac *authConnection) addRecorder(rec *recorder.AsciicastV3Recorder) {
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	if ac.recorders == nil {
+		ac.recorders = make(map[*recorder.AsciicastV3Recorder]struct{})
+	}
+	ac.recorders[rec] = struct{}{}
+}
+
+func (ac *authConnection) removeRecorder(rec *recorder.AsciicastV3Recorder) {
+	ac.mu.Lock()
+	defer ac.mu.Unlock()
+	delete(ac.recorders, rec)
+}
+
+// closeRecorders gracefully finalizes all active recordings of the
+// connection. Subsequent writes to them are silently discarded, so the
+// sessions keep running but no new recording data is produced.
+func (ac *authConnection) closeRecorders() {
+	ac.mu.RLock()
+	recorders := make([]*recorder.AsciicastV3Recorder, 0, len(ac.recorders))
+	for rec := range ac.recorders {
+		recorders = append(recorders, rec)
+	}
+	ac.mu.RUnlock()
+
+	for _, rec := range recorders {
+		if err := rec.Close(); err != nil {
+			slog.Warn("failed to finalize recording", "file", rec.Path(), "error", err)
+		}
+	}
 }
 
 type authConnectionKey struct{}
@@ -292,6 +342,7 @@ func (srv *Server) Start() error {
 		"public_key", srv.marshalAuthorizedKey(srv.signer.PublicKey()),
 	)
 
+	srv.recoverRecordings()
 	srv.fileWatcher()
 	srv.diskCleanupWorker()
 	srv.revalidateActiveConnectionsWorker()
@@ -327,6 +378,13 @@ func (srv *Server) Start() error {
 }
 
 func (srv *Server) Stop() error {
+	srv.stopOnce.Do(func() {
+		srv.stopErr = srv.stop()
+	})
+	return srv.stopErr
+}
+
+func (srv *Server) stop() error {
 	slog.Info("stopping SSH server")
 
 	srv.cancel()
@@ -357,6 +415,19 @@ func (srv *Server) Stop() error {
 	case <-time.After(10 * time.Second):
 		slog.Warn("shutdown timeout, some connection handlers are still running")
 	}
+
+	// Finalize any recordings that are still open (e.g. from sessions that
+	// did not finish before the shutdown timeout), so no unidentifiable
+	// temporary files are left behind.
+	srv.recorders.Range(func(key, value any) bool {
+		if rec, ok := key.(*recorder.AsciicastV3Recorder); ok {
+			if err := rec.Close(); err != nil {
+				slog.Warn("failed to finalize recording on shutdown", "file", rec.Path(), "error", err)
+			}
+		}
+		srv.recorders.Delete(key)
+		return true
+	})
 
 	if srv.credentialProvider != nil {
 		if err := srv.credentialProvider.Close(); err != nil {
@@ -462,16 +533,21 @@ func (srv *Server) handleConnection(tcpConn net.Conn) error {
 	var sessionCount, forwardCount atomic.Int64
 	var sessionSeqCount atomic.Uint64
 
+	// connWg tracks the request/channel loops and all session and forward
+	// handlers of this connection, so that handleConnection only returns
+	// once they have finished (and their recordings have been finalized).
+	var connWg sync.WaitGroup
+
 	// Handle global requests
-	go func() {
+	connWg.Go(func() {
 		for req := range requests {
 			switch req.Type {
 			case "tcpip-forward", "cancel-tcpip-forward":
-				if err := srv.handleTCPIPForward(backendConn, authConn.pubKeyOpts, req); err != nil {
+				if err := srv.handleTCPIPForward(backendConn, authConn.getPubKeyOpts(), req); err != nil {
 					slog.Error("tcpip-forward error", "error", err)
 				}
 			case "streamlocal-forward@openssh.com", "cancel-streamlocal-forward@openssh.com":
-				if err := srv.handleStreamLocalForward(backendConn, authConn.pubKeyOpts, req); err != nil {
+				if err := srv.handleStreamLocalForward(backendConn, authConn.getPubKeyOpts(), req); err != nil {
 					slog.Error("streamlocal-forward error", "error", err)
 				}
 			case "keepalive@openssh.com":
@@ -485,10 +561,10 @@ func (srv *Server) handleConnection(tcpConn net.Conn) error {
 				}
 			}
 		}
-	}()
+	})
 
 	// Handle frontend channels
-	go func() {
+	connWg.Go(func() {
 		for newChannel := range channels {
 			switch newChannel.ChannelType() {
 			case "session":
@@ -500,12 +576,12 @@ func (srv *Server) handleConnection(tcpConn net.Conn) error {
 					continue
 				}
 				sessionSeq := sessionSeqCount.Add(1)
-				go func() {
+				connWg.Go(func() {
 					defer sessionCount.Add(-1)
 					if err := srv.handleSession(frontendConn, backendConn, authConn, newChannel, sessionSeq); err != nil {
 						slog.Error("session error", "error", err)
 					}
-				}()
+				})
 			case "direct-tcpip":
 				if n := forwardCount.Add(1); srv.config.ForwardsMax > 0 && n > int64(srv.config.ForwardsMax) {
 					forwardCount.Add(-1)
@@ -514,12 +590,12 @@ func (srv *Server) handleConnection(tcpConn net.Conn) error {
 					_ = newChannel.Reject(ssh.ResourceShortage, "too many concurrent forwards")
 					continue
 				}
-				go func() {
+				connWg.Go(func() {
 					defer forwardCount.Add(-1)
-					if err := srv.handleDirectTCPIP(backendConn, authConn.pubKeyOpts, newChannel); err != nil {
+					if err := srv.handleDirectTCPIP(backendConn, authConn.getPubKeyOpts(), newChannel); err != nil {
 						slog.Error("direct-tcpip error", "error", err)
 					}
-				}()
+				})
 			case "direct-streamlocal@openssh.com":
 				if n := forwardCount.Add(1); srv.config.ForwardsMax > 0 && n > int64(srv.config.ForwardsMax) {
 					forwardCount.Add(-1)
@@ -528,21 +604,21 @@ func (srv *Server) handleConnection(tcpConn net.Conn) error {
 					_ = newChannel.Reject(ssh.ResourceShortage, "too many concurrent forwards")
 					continue
 				}
-				go func() {
+				connWg.Go(func() {
 					defer forwardCount.Add(-1)
-					if err := srv.handleDirectStreamLocal(backendConn, authConn.pubKeyOpts, newChannel); err != nil {
+					if err := srv.handleDirectStreamLocal(backendConn, authConn.getPubKeyOpts(), newChannel); err != nil {
 						slog.Error("direct-streamlocal error", "error", err)
 					}
-				}()
+				})
 			default:
 				slog.Warn("unsupported channel type", "type", newChannel.ChannelType())
 				_ = newChannel.Reject(ssh.UnknownChannelType, "unsupported channel type")
 			}
 		}
-	}()
+	})
 
 	// Handle backend channels
-	go func() {
+	connWg.Go(func() {
 		forwardedTCPIP := backendConn.HandleChannelOpen("forwarded-tcpip")
 		forwardedStreamLocal := backendConn.HandleChannelOpen("forwarded-streamlocal@openssh.com")
 		for forwardedTCPIP != nil || forwardedStreamLocal != nil {
@@ -559,12 +635,12 @@ func (srv *Server) handleConnection(tcpConn net.Conn) error {
 					_ = newChannel.Reject(ssh.ResourceShortage, "too many concurrent forwards")
 					continue
 				}
-				go func() {
+				connWg.Go(func() {
 					defer forwardCount.Add(-1)
-					if err := srv.handleForwardedTCPIP(frontendConn, authConn.pubKeyOpts, newChannel); err != nil {
+					if err := srv.handleForwardedTCPIP(frontendConn, authConn.getPubKeyOpts(), newChannel); err != nil {
 						slog.Error("forwarded-tcpip error", "error", err)
 					}
-				}()
+				})
 			case newChannel, ok := <-forwardedStreamLocal:
 				if !ok {
 					forwardedStreamLocal = nil
@@ -577,17 +653,23 @@ func (srv *Server) handleConnection(tcpConn net.Conn) error {
 					_ = newChannel.Reject(ssh.ResourceShortage, "too many concurrent forwards")
 					continue
 				}
-				go func() {
+				connWg.Go(func() {
 					defer forwardCount.Add(-1)
-					if err := srv.handleForwardedStreamLocal(frontendConn, authConn.pubKeyOpts, newChannel); err != nil {
+					if err := srv.handleForwardedStreamLocal(frontendConn, authConn.getPubKeyOpts(), newChannel); err != nil {
 						slog.Error("forwarded-streamlocal error", "error", err)
 					}
-				}()
+				})
 			}
 		}
-	}()
+	})
 
 	_ = frontendConn.Wait()
+
+	// Close the backend connection so in-progress session handlers can
+	// finish and gracefully finalize their recordings before returning.
+	_ = backendConn.Close()
+
+	connWg.Wait()
 
 	return nil
 }
@@ -613,9 +695,11 @@ func (srv *Server) handleSession(
 	srv.metrics.SessionsActive.Add(1)
 	defer srv.metrics.SessionsActive.Add(-1)
 
+	pubKeyOpts := authConn.getPubKeyOpts()
+
 	var asciicastRec *recorder.AsciicastV3Recorder
 	var asciicastHeader *recorder.AsciicastV3Header
-	if srv.config.RecordingsDir != "" && !authConn.pubKeyOpts.NoRecording {
+	if srv.config.RecordingsDir != "" && !pubKeyOpts.NoRecording {
 		now := time.Now().UTC()
 		nodeSuffix := ""
 		if srv.config.NodeID != "" {
@@ -639,12 +723,18 @@ func (srv *Server) handleSession(
 			SessionID:     authConn.sessionID,
 			SessionSeq:    sessionSeq,
 			Fingerprint:   authConn.pubKeyFingerprint,
-			Comment:       authConn.pubKeyOpts.Comment,
+			Comment:       pubKeyOpts.Comment,
 		}
-		defer func() { _ = asciicastRec.Close() }()
+		srv.recorders.Store(asciicastRec, struct{}{})
+		authConn.addRecorder(asciicastRec)
+		defer func() {
+			_ = asciicastRec.Close()
+			srv.recorders.Delete(asciicastRec)
+			authConn.removeRecorder(asciicastRec)
+		}()
 	}
 
-	for _, env := range authConn.pubKeyOpts.Environments {
+	for _, env := range pubKeyOpts.Environments {
 		if env.Sign == "" {
 			if err := backendSession.Setenv(env.Name, env.Value); err != nil {
 				slog.Debug("failed to set environment variable from authorized key", "name", env.Name, "error", err)
@@ -696,14 +786,29 @@ func (srv *Server) handleSession(
 		_, _ = io.CopyBuffer(writers, backendStderr, buf.([]byte))
 	}()
 
+	// ssh.Session is not safe for concurrent Start and Wait, so signal when
+	// the backend session has been started (or when the requests handler
+	// finished without starting it) before waiting for its exit status.
+	sessionStarted := make(chan struct{})
+	var sessionStartedOnce sync.Once
+	markSessionStarted := func() {
+		sessionStartedOnce.Do(func() { close(sessionStarted) })
+	}
+	requestsDone := make(chan struct{})
 	go func() {
-		if err := srv.handleRequests(backendSession, authConn.pubKeyOpts, requests, asciicastRec, asciicastHeader); err != nil {
+		defer close(requestsDone)
+		if err := srv.handleRequests(backendSession, pubKeyOpts, requests, asciicastRec, asciicastHeader, markSessionStarted); err != nil {
 			slog.Error("failed to handle request", "error", err)
 		}
 		_ = backendSession.Close()
 	}()
 
 	wg.Wait()
+
+	select {
+	case <-sessionStarted:
+	case <-requestsDone:
+	}
 
 	exitStatus := uint32(0)
 	if err = backendSession.Wait(); err != nil && err != io.EOF {
@@ -732,6 +837,7 @@ func (srv *Server) handleSession(
 func (srv *Server) handleRequests(
 	backendSession *ssh.Session, authKeyOpts *authkeys.AuthorizedKeyOptions, requests <-chan *ssh.Request,
 	asciicastRec *recorder.AsciicastV3Recorder, asciicastHeader *recorder.AsciicastV3Header,
+	onStart func(),
 ) error {
 	ptyRequested := false
 	for req := range requests {
@@ -866,6 +972,7 @@ func (srv *Server) handleRequests(
 				slog.Error("session run error", "error", err)
 				break
 			}
+			onStart()
 			ok = true
 		case "shell":
 			if authKeyOpts.Command == sftpCommand {
@@ -897,6 +1004,7 @@ func (srv *Server) handleRequests(
 					break
 				}
 			}
+			onStart()
 			ok = true
 		case "subsystem":
 			var payload struct {
@@ -929,6 +1037,7 @@ func (srv *Server) handleRequests(
 					slog.Error("failed to request sftp subsystem", "error", err)
 					break
 				}
+				onStart()
 				ok = true
 			default:
 				slog.Warn("unsupported subsystem", "subsystem", payload.Subsystem)
@@ -1545,6 +1654,19 @@ func (srv *Server) revalidateActiveConnections() {
 
 		decision := srv.authorizePublicKey(authConn.authRequest)
 		if decision.allowed() {
+			// The connection is still authorized, converge it to the new rules
+			prevOpts := authConn.getPubKeyOpts()
+			authConn.setPubKeyOpts(decision.pubKeyOpts)
+			if prevOpts != nil && !prevOpts.NoRecording && decision.pubKeyOpts.NoRecording {
+				slog.Info("recording disabled by authorized keys reload, finalizing active recordings",
+					"backend", authConn.user,
+					"remote_addr", authConn.remoteAddr,
+					"session_id", authConn.sessionID,
+					"fingerprint", authConn.pubKeyFingerprint,
+					"comment", decision.pubKeyOpts.Comment,
+				)
+				authConn.closeRecorders()
+			}
 			return true
 		}
 
@@ -1840,10 +1962,102 @@ func (srv *Server) fileWatcher() {
 	}()
 }
 
+func (srv *Server) isOwnRecordingName(name string) bool {
+	name = strings.TrimSuffix(name, ".tmp")
+	if !strings.HasSuffix(name, ".cast.gz") {
+		return false
+	}
+	if srv.config.NodeID != "" {
+		stem := strings.TrimSuffix(name, ".cast.gz")
+		parts := strings.SplitN(stem, "-", 3)
+		if len(parts) != 3 || parts[2] != srv.config.NodeID {
+			return false
+		}
+	}
+	return true
+}
+
+// activeRecordingPaths returns the set of recording paths (temporary and
+// final) that are currently being written by this process and must not be
+// touched by the cleanup or the recovery logic.
+func (srv *Server) activeRecordingPaths() map[string]struct{} {
+	active := make(map[string]struct{})
+	srv.recorders.Range(func(key, value any) bool {
+		if rec, ok := key.(*recorder.AsciicastV3Recorder); ok {
+			active[rec.TmpPath()] = struct{}{}
+			active[rec.Path()] = struct{}{}
+		}
+		return true
+	})
+	return active
+}
+
+// recoverRecordings finalizes temporary recordings left behind by a previous
+// run (e.g. after a crash or an ungraceful shutdown), so the recordings
+// directory does not retain unidentifiable residue. Temporary files still
+// locked by another process (i.e. actively written elsewhere) are left
+// untouched, and existing formal recordings are never overwritten.
+func (srv *Server) recoverRecordings() {
+	if srv.config.RecordingsDir == "" {
+		return
+	}
+
+	active := srv.activeRecordingPaths()
+
+	_ = filepath.WalkDir(srv.config.RecordingsDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".tmp") || !srv.isOwnRecordingName(d.Name()) {
+			return nil
+		}
+		if _, ok := active[filepath.Clean(path)]; ok {
+			return nil
+		}
+
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+
+		// A temporary file without content carries no identifiable
+		// information, remove it instead of finalizing an empty recording
+		if info.Size() == 0 {
+			if err := os.Remove(path); err != nil {
+				slog.Warn("failed to remove empty temporary recording", "file", path, "error", err)
+			}
+			return nil
+		}
+
+		// Skip temporary files still locked by another process
+		file, err := os.OpenFile(filepath.Clean(path), os.O_RDWR, 0600)
+		if err != nil {
+			slog.Warn("failed to open temporary recording for recovery", "file", path, "error", err)
+			return nil
+		}
+		if err := disk.LockFile(file); err != nil {
+			_ = file.Close()
+			return nil
+		}
+		_ = disk.UnlockFile(file)
+		_ = file.Close()
+
+		finalPath, err := recorder.Finalize(path, strings.TrimSuffix(path, ".tmp"))
+		if err != nil {
+			slog.Warn("failed to recover temporary recording", "file", path, "error", err)
+			return nil
+		}
+		slog.Info("recovered recording from previous run", "from", path, "to", finalPath)
+		return nil
+	})
+}
+
 func (srv *Server) diskCleanup() (ok bool, deleted bool, err error) {
 	if err := os.MkdirAll(srv.config.RecordingsDir, 0700); err != nil {
 		return false, false, err
 	}
+
+	active := srv.activeRecordingPaths()
 
 	type recording struct {
 		path    string
@@ -1861,16 +2075,12 @@ func (srv *Server) diskCleanup() (ok bool, deleted bool, err error) {
 			dirs = append(dirs, path)
 			return nil
 		}
-		name := strings.TrimSuffix(filepath.Base(path), ".tmp")
-		if !strings.HasSuffix(name, ".cast.gz") {
+		if !srv.isOwnRecordingName(d.Name()) {
 			return nil
 		}
-		if srv.config.NodeID != "" {
-			name = strings.TrimSuffix(name, ".cast.gz")
-			parts := strings.SplitN(name, "-", 3)
-			if len(parts) != 3 || parts[2] != srv.config.NodeID {
-				return nil
-			}
+		// Never touch recordings that are still being written
+		if _, ok := active[filepath.Clean(path)]; ok {
+			return nil
 		}
 		info, err := d.Info()
 		if err != nil {

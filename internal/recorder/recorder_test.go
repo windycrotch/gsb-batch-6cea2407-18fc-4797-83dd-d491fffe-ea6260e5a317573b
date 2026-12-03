@@ -107,4 +107,47 @@ func TestAsciicastV3Recorder(t *testing.T) {
 			return
 		}
 	})
+
+	t.Run("finalize_no_overwrite", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "120000-aaaaaaaaaaaaaaaaaaaa_1-node-a.cast.gz")
+
+		if err := os.WriteFile(path, []byte("existing"), 0600); err != nil {
+			t.Fatalf("failed to create existing recording: %v", err)
+		}
+
+		rec := NewAsciicastV3Recorder(path)
+		if err := rec.WriteHeader(NewAsciicastV3Header("title")); err != nil {
+			t.Errorf("failed to write header: %v", err)
+			return
+		}
+		if err := rec.Close(); err != nil {
+			t.Errorf("failed to close recorder: %v", err)
+			return
+		}
+
+		// The existing formal recording must be untouched
+		if content, err := os.ReadFile(path); err != nil || string(content) != "existing" {
+			t.Errorf("expected existing recording to be preserved, got %q: %v", string(content), err)
+			return
+		}
+
+		// The new recording must have been finalized under a unique name
+		// that still matches the per-node recording name pattern
+		uniquePath := filepath.Join(dir, "120000-aaaaaaaaaaaaaaaaaaaa_1~1-node-a.cast.gz")
+		lines := readLines(t, uniquePath)
+		if len(lines) != 1 {
+			t.Errorf("expected 1 line, got %d: %q", len(lines), lines)
+			return
+		}
+		if !strings.Contains(lines[0], `"title":"title"`) {
+			t.Errorf("expected finalized recording to contain header, got %q", lines[0])
+			return
+		}
+
+		if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+			t.Errorf("expected temporary file to be gone")
+			return
+		}
+	})
 }
