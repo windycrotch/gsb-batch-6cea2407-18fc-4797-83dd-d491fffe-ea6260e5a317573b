@@ -64,10 +64,19 @@ func (t *TokenValidator) fetchJWKS(ctx context.Context, spec *issuerSpec, force 
 		return nil, err
 	}
 
-	// The shared fetch ignores its initiator's cancellation.
-	fetchCtx := context.WithoutCancel(ctx)
+	// Admit before entering singleflight so Close's drain waits for this
+	// call; the matching Done runs when fetchJWKS returns (the result channel
+	// means the coalesced fetch — including its cache write — has finished).
+	if !t.beginFetch() {
+		return nil, ErrValidatorClosed
+	}
+	defer t.fetchWG.Done()
+
+	// The shared fetch ignores its initiator's cancellation so concurrent
+	// waiters are not abandoned by one caller giving up; it is bound to the
+	// validator's own context instead, which Close cancels on shutdown.
 	ch := t.sfGroup.DoChan(key, func() (any, error) {
-		jwks, err := t.fetchAndCacheJWKS(fetchCtx, spec, force)
+		jwks, err := t.fetchAndCacheJWKS(t.runCtx, spec, force)
 		if err != nil {
 			t.jwksState.recordFailure(key, t.timeNow(), err)
 			return nil, err

@@ -80,7 +80,8 @@ func main() {
 	}
 	awsClient.SetConfigSource(provider.Get)
 
-	extractor, err := newLocalExtractor(provider, validator.NewTokenValidator(provider, jwksCache))
+	tokenValidator := validator.NewTokenValidator(provider, jwksCache)
+	extractor, err := newLocalExtractor(provider, tokenValidator)
 	if err != nil {
 		logevent.Error(ctx, logger, logevent.AppInitFailure, "startup failed",
 			slog.String("component", "claims_extractor"), slog.String("error", err.Error()))
@@ -120,6 +121,12 @@ func main() {
 		logevent.Error(ctx, logger, logevent.HTTPServerFailure, "server error",
 			slog.String("error", err.Error()))
 		os.Exit(1)
+	}
+
+	// Drain any JWKS fetches still coalesced in flight before the process exits.
+	if err := tokenValidator.Close(); err != nil {
+		logevent.Error(ctx, logger, logevent.AppStop, "JWKS validator shutdown failed",
+			slog.String("error", err.Error()))
 	}
 
 	logevent.Info(ctx, logger, logevent.AppStop, "server stopped")

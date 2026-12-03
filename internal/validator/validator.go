@@ -50,6 +50,9 @@ var (
 	ErrTokenLifetimeExceeded = errors.New("token lifetime exceeds maximum allowed")
 	// ErrTokenTooOld is returned when now-iat exceeds MaxTokenAge.
 	ErrTokenTooOld = errors.New("token age exceeds maximum allowed")
+	// ErrValidatorClosed is returned after TokenValidator.Close has begun
+	// shutdown; no new validation or JWKS fetch is accepted.
+	ErrValidatorClosed = errors.New("token validator is closed")
 )
 
 // TokenValidatorInterface validates an OIDC token end to end and normalizes it to a canonical subject + raw claims.
@@ -134,6 +137,19 @@ type TokenValidator struct {
 	jwksURICache sync.Map // issuer -> discoveredURI
 	jwksState    jwksState
 	sfGroup      singleflight.Group
+
+	// runCtx/runCancel bound the shared JWKS fetches to the validator's
+	// lifetime: per-request cancellation never aborts a coalesced fetch (see
+	// fetchJWKS), but Close cancels every in-flight remote read. closeMu
+	// serializes admission of tracked fetches with Close so Wait cannot miss
+	// a newly admitted call; fetchWG tracks the fetchJWKS calls whose
+	// singleflight result carries the cache write.
+	runCtx    context.Context
+	runCancel context.CancelFunc
+	closeMu   sync.Mutex
+	closed    bool
+	closeOnce sync.Once
+	fetchWG   sync.WaitGroup
 }
 
 // TokenValidatorOption customizes a TokenValidator at construction time.
@@ -160,6 +176,7 @@ func NewTokenValidator(provider *config.Provider, jwksCache cache.Cache, opts ..
 		timeNow:              time.Now,
 	}
 	t.httpc = newSecureHTTPClient(t.allowInsecureIssuers, 5*time.Second)
+	t.runCtx, t.runCancel = context.WithCancel(context.Background())
 
 	for _, opt := range opts {
 		opt(t)
@@ -169,6 +186,43 @@ func NewTokenValidator(provider *config.Provider, jwksCache cache.Cache, opts ..
 	t.keyMemo = newKeyMemo()
 	t.rebuildSnapshot(cfg)
 	return t
+}
+
+// Close shuts the validator down. It cancels the context bound to every
+// coalesced JWKS/discovery fetch (aborting blocked remote reads) and waits for
+// all admitted fetchJWKS calls to return, so no remote request or cache write
+// outlives shutdown. After Close, Validate and fetchJWKS fail with
+// ErrValidatorClosed. Safe to call concurrently and more than once; the first
+// call performs the cancellation and drain, later calls wait on the drain.
+func (t *TokenValidator) Close() error {
+	t.closeOnce.Do(func() {
+		t.closeMu.Lock()
+		t.closed = true
+		t.closeMu.Unlock()
+		t.runCancel()
+	})
+	t.fetchWG.Wait()
+	return nil
+}
+
+// isClosed reports whether Close has begun.
+func (t *TokenValidator) isClosed() bool {
+	t.closeMu.Lock()
+	defer t.closeMu.Unlock()
+	return t.closed
+}
+
+// beginFetch admits one fetchJWKS call into the shutdown wait group. The
+// closed check and the WaitGroup Add share closeMu with Close's flag set, so
+// a call that observes "open" is always counted before Close's Wait can run.
+func (t *TokenValidator) beginFetch() bool {
+	t.closeMu.Lock()
+	defer t.closeMu.Unlock()
+	if t.closed {
+		return false
+	}
+	t.fetchWG.Add(1)
+	return true
 }
 
 // currentConfig returns the provider's active configuration.
@@ -224,6 +278,10 @@ func (t *TokenValidator) Validate(ctx context.Context, tokenString string) (*typ
 
 // validateWith is Validate against the config generation the caller pinned.
 func (t *TokenValidator) validateWith(ctx context.Context, cfg *config.Config, tokenString string) (*types.Claims, error) {
+	if t.isClosed() {
+		return nil, ErrValidatorClosed
+	}
+
 	maxTokenBytes := cfg.MaxTokenBytes
 	if maxTokenBytes <= 0 {
 		maxTokenBytes = defaultMaxTokenBytes

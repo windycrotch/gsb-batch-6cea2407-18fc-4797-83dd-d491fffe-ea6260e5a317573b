@@ -39,3 +39,13 @@ func (s *SelfExtractor) Extract(ctx context.Context, input ExtractionInput) (*ty
 	}
 	return s.v.Validate(ctx, input.Token)
 }
+
+// Close drains the wrapped validator's in-flight JWKS fetches when it supports
+// shutdown (the production *TokenValidator does); validators without a Close
+// seam make this a no-op so test doubles stay usable.
+func (s *SelfExtractor) Close() error {
+	if c, ok := s.v.(interface{ Close() error }); ok {
+		return c.Close()
+	}
+	return nil
+}

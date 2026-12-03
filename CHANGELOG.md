@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - `make fmt` applies `go fix` modernizers; CI fails when `go fix` would still rewrite code.
+- JWKS fetches are bound to the validator's lifetime context: `TokenValidator.Close` cancels in-flight JWKS/discovery reads and drains tracked fetches and their cache writes; the local server and the Lambda SIGTERM cleanup call it on shutdown. Cross-state tests pin rotation-refetch caching, outage fail-closed behavior, kid-flood rate limiting, and config-generation interleaving under `-race`.
 
 ### Documentation
 

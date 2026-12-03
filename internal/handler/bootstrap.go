@@ -278,9 +278,18 @@ func buildConfigProvider(cfg *config.Config, consumer aws.AwsConsumerInterface) 
 	return provider, nil
 }
 
-// Cleanup flushes buffered audit records and stops the S3 logger's batch timer.
+// Cleanup drains in-flight JWKS fetches, flushes buffered audit records and
+// stops the S3 logger's batch timer.
 func (b *Bootstrap) Cleanup() {
 	ctx := context.Background()
+	// Stop the validator's remote JWKS/discovery reads first so no request
+	// can still be in flight (and emitting audit) while the sink flushes.
+	if c, ok := b.Extractor.(interface{ Close() error }); ok {
+		if err := c.Close(); err != nil {
+			logevent.Error(ctx, b.Logger, logevent.AppStop, "validator shutdown failed",
+				slog.String("error", err.Error()))
+		}
+	}
 	if err := b.S3Logger.Close(); err != nil {
 		logevent.Error(ctx, b.Logger, logevent.AuditFlushFailure, "failed to flush audit records",
 			slog.String("error", err.Error()))
