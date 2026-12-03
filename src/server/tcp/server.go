@@ -9,6 +9,7 @@ package tcp
 import (
 	"crypto/tls"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/yyyar/gobetween/balance"
@@ -58,8 +59,11 @@ type Server struct {
 	/* Channel for dropping connections or connectons to drop */
 	disconnect chan (net.Conn)
 
-	/* Stop channel */
-	stop chan bool
+	/* Stop channel. Closed once by Stop. */
+	stop chan struct{}
+
+	/* Guarantees Stop() is idempotent */
+	stopOnce sync.Once
 
 	/* Tls config used to connect to backends */
 	backendsTlsConfg *tls.Config
@@ -90,7 +94,7 @@ func New(name string, cfg config.Server) (*Server, error) {
 	server := &Server{
 		name:         name,
 		cfg:          cfg,
-		stop:         make(chan bool),
+		stop:         make(chan struct{}),
 		disconnect:   make(chan net.Conn),
 		connect:      make(chan *core.TcpContext),
 		clients:      make(map[string]net.Conn),
@@ -152,13 +156,20 @@ func (this *Server) Start() error {
 				this.HandleClientConnect(ctx)
 
 			case <-this.stop:
+				logging.For("server").Info("Stopping ", this.name)
+
+				// Stop the scheduler first: this closes the election/ops
+				// lifecycle gates and waits for its actor to exit, so no
+				// connection goroutine can block on scheduler channels or
+				// mutate scheduler state afterwards.
 				this.scheduler.Stop()
 				this.statsHandler.Stop()
+
 				if this.listener != nil {
 					this.listener.Close()
-					for _, conn := range this.clients {
-						conn.Close()
-					}
+				}
+				for _, conn := range this.clients {
+					conn.Close()
 				}
 				this.clients = make(map[string]net.Conn)
 				return
@@ -187,7 +198,7 @@ func (this *Server) Start() error {
 func (this *Server) HandleClientDisconnect(client net.Conn) {
 	client.Close()
 	delete(this.clients, client.RemoteAddr().String())
-	this.statsHandler.Connections <- uint(len(this.clients))
+	this.statsHandler.PushConnections(uint(len(this.clients)))
 }
 
 /**
@@ -204,10 +215,16 @@ func (this *Server) HandleClientConnect(ctx *core.TcpContext) {
 	}
 
 	this.clients[client.RemoteAddr().String()] = client
-	this.statsHandler.Connections <- uint(len(this.clients))
+	this.statsHandler.PushConnections(uint(len(this.clients)))
 	go func() {
 		this.handle(ctx)
-		this.disconnect <- client
+		// Report disconnect to the event loop, but never block shutdown:
+		// once stop is closed the event loop is gone and the client map
+		// has already been reset.
+		select {
+		case this.disconnect <- client:
+		case <-this.stop:
+		}
 	}()
 }
 
@@ -219,7 +236,9 @@ func (this *Server) Stop() {
 	log := logging.For("server.Listen")
 	log.Info("Stopping ", this.name)
 
-	this.stop <- true
+	this.stopOnce.Do(func() {
+		close(this.stop)
+	})
 }
 
 func (this *Server) wrap(conn net.Conn, sniEnabled bool) {
@@ -245,11 +264,15 @@ func (this *Server) wrap(conn net.Conn, sniEnabled bool) {
 		conn = tls.Server(conn, this.tlsConfig)
 	}
 
-	this.connect <- &core.TcpContext{
+	select {
+	case this.connect <- &core.TcpContext{
 		hostname,
 		conn,
+	}:
+	case <-this.stop:
+		// Server is stopping; do not hand the connection to a dead loop.
+		conn.Close()
 	}
-
 }
 
 /**
@@ -287,12 +310,20 @@ func (this *Server) Listen() (err error) {
 
 /**
  * Handle incoming connection and prox it to backend
+ *
+ * The connection owns exactly one scheduler Lease obtained from Acquire.
+ * The lease reserves one active-connection slot atomically with the
+ * election and is released exactly once via defer on every terminal path
+ * (access rejection happens before acquisition and needs no accounting;
+ * dial failures, proxy-protocol failures, timeouts and normal closes all
+ * flow through the deferred Release).
  */
 func (this *Server) handle(ctx *core.TcpContext) {
 	clientConn := ctx.Conn
 	log := logging.For("server.handle [" + this.cfg.Bind + "]")
 
-	/* Check access if needed */
+	/* Check access if needed. Rejected clients are closed before any
+	 * backend is selected or counted, so there is no lease to release. */
 	if this.access != nil {
 		if !this.access.Allows(&clientConn.RemoteAddr().(*net.TCPAddr).IP) {
 			log.Debug("Client disallowed to connect ", clientConn.RemoteAddr())
@@ -303,13 +334,18 @@ func (this *Server) handle(ctx *core.TcpContext) {
 
 	log.Debug("Accepted ", clientConn.RemoteAddr(), " -> ", this.listener.Addr())
 
-	/* Find out backend for proxying */
-	var err error
-	backend, err := this.scheduler.TakeBackend(ctx)
+	/* Elect a backend and atomically reserve the active connection slot.
+	 * After this point the deferred Release is the single exactly-once
+	 * accounting cleanup for this connection. */
+	lease, err := this.scheduler.Acquire(ctx)
 	if err != nil {
 		log.Error(err, "; Closing connection: ", clientConn.RemoteAddr())
+		clientConn.Close()
 		return
 	}
+	defer lease.Release()
+
+	backend := lease.Backend()
 
 	/* Connect to backend */
 	var backendConn net.Conn
@@ -324,12 +360,17 @@ func (this *Server) handle(ctx *core.TcpContext) {
 	}
 
 	if err != nil {
-		this.scheduler.IncrementRefused(*backend)
+		// Dial failure: the reserved slot is reclaimed by the deferred
+		// Release exactly once; refused count is still recorded.
+		this.scheduler.IncrementRefused(backend)
 		log.Error(err)
 		return
 	}
-	this.scheduler.IncrementConnection(*backend)
-	defer this.scheduler.DecrementConnection(*backend)
+
+	// Backend connection established: account cumulative total. The
+	// active slot was already reserved at election and is released by the
+	// deferred lease.Release, so there is no second active increment.
+	lease.Confirm()
 
 	/* Send proxy protocol header if configured */
 	if this.cfg.ProxyProtocol != nil {
@@ -362,14 +403,14 @@ func (this *Server) handle(ctx *core.TcpContext) {
 				cs = nil
 				continue
 			}
-			this.scheduler.IncrementRx(*backend, s.CountWrite)
+			this.scheduler.IncrementRx(backend, s.CountWrite)
 		case s, ok := <-bs:
 			isTx = ok
 			if !ok {
 				bs = nil
 				continue
 			}
-			this.scheduler.IncrementTx(*backend, s.CountWrite)
+			this.scheduler.IncrementTx(backend, s.CountWrite)
 		}
 	}
 

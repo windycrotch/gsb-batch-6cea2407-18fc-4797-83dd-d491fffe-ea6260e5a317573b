@@ -54,7 +54,7 @@ func SendProxyProtocolV1(client net.Conn, backend net.Conn) error {
 
 	_, err = h.WriteTo(backend)
 	if err != nil {
-		return nil
+		return err
 	}
 	return nil
 }

@@ -296,7 +296,7 @@ func (this *Server) cleanup() {
 
 	}
 
-	this.scheduler.StatsHandler.Connections <- uint(len(this.sessions))
+	this.scheduler.StatsHandler.PushConnections(uint(len(this.sessions)))
 }
 
 /**
@@ -376,7 +376,7 @@ func (this *Server) getOrCreateSession(cfg session.Config, clientAddr *net.UDPAd
 
 	this.sessions[key] = s
 
-	this.scheduler.StatsHandler.Connections <- uint(len(this.sessions))
+	this.scheduler.StatsHandler.PushConnections(uint(len(this.sessions)))
 
 	return s, nil
 }

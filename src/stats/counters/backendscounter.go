@@ -7,6 +7,7 @@ package counters
  */
 
 import (
+	"sync"
 	"time"
 
 	"github.com/yyyar/gobetween/core"
@@ -18,7 +19,7 @@ const (
 )
 
 /**
- * Bandwidth counter for backends pool
+ * BackendsBandwidthCounter
  */
 type BackendsBandwidthCounter struct {
 
@@ -36,8 +37,11 @@ type BackendsBandwidthCounter struct {
 	/* Output channel for counted stats */
 	Out chan BandwidthStats
 
-	/* Stop channel */
-	stop chan bool
+	/* Stop channel. Closed once by Stop. */
+	stop chan struct{}
+
+	/* Guarantees Stop() is idempotent */
+	stopOnce sync.Once
 }
 
 /**
@@ -49,7 +53,7 @@ func NewBackendsBandwidthCounter() *BackendsBandwidthCounter {
 		In:       make(chan []core.Target),
 		Traffic:  make(chan core.ReadWriteCount),
 		Out:      make(chan BandwidthStats),
-		stop:     make(chan bool),
+		stop:     make(chan struct{}),
 	}
 }
 
@@ -71,10 +75,9 @@ func (this *BackendsBandwidthCounter) Start() {
 				}
 				this.counters = nil
 
-				// close channels
-				close(this.In)
-				close(this.Traffic)
-				close(this.Out)
+				// Data channels are intentionally not closed: producers
+				// (stats handler forwarding goroutines) may still send to
+				// Traffic, and a send on a closed channel would panic.
 				return
 
 			// new backends available
@@ -87,12 +90,23 @@ func (this *BackendsBandwidthCounter) Start() {
 				counter, ok := this.counters[rwc.Target]
 				// ignore stats for backend that is not is list
 				if ok {
-					counter.Traffic <- rwc
+					counter.PushTraffic(rwc)
 				}
 			}
 
 		}
 	}()
+}
+
+/**
+ * Push a traffic delta to the aggregator; drops it when stopping so a
+ * forwarding goroutine can never block on a dead counter.
+ */
+func (this *BackendsBandwidthCounter) PushTraffic(rwc core.ReadWriteCount) {
+	select {
+	case this.Traffic <- rwc:
+	case <-this.stop:
+	}
 }
 
 /**
@@ -136,5 +150,7 @@ func (this *BackendsBandwidthCounter) UpdateCounters(targets []core.Target) {
  * Stop backends counter
  */
 func (this *BackendsBandwidthCounter) Stop() {
-	this.stop <- true
+	this.stopOnce.Do(func() {
+		close(this.stop)
+	})
 }

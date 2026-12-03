@@ -7,6 +7,7 @@ package discovery
  */
 
 import (
+	"sync"
 	"time"
 
 	"github.com/yyyar/gobetween/config"
@@ -83,9 +84,12 @@ type Discovery struct {
 	out chan ([]core.Backend)
 
 	/**
-	 * Channel for stopping discovery
+	 * Channel for stopping discovery. Closed once by Stop.
 	 */
-	stop chan bool
+	stop chan struct{}
+
+	/* Guarantees Stop() is idempotent */
+	stopOnce sync.Once
 }
 
 /**
@@ -96,7 +100,7 @@ func (this *Discovery) Start() {
 	log := logging.For("discovery")
 
 	this.out = make(chan []core.Backend)
-	this.stop = make(chan bool)
+	this.stop = make(chan struct{})
 
 	// Prepare interval
 	interval, err := time.ParseDuration(this.cfg.Interval)
@@ -158,12 +162,12 @@ func (this *Discovery) Start() {
 }
 
 func (this *Discovery) send() bool {
-	// out if not stopped
+	// Deliver if the scheduler is receiving; abort immediately when
+	// stopping so a discovery update can never block shutdown.
 	select {
 	case <-this.stop:
 		return false
-	default:
-		this.out <- *this.backends
+	case this.out <- *this.backends:
 		return true
 	}
 }
@@ -194,7 +198,9 @@ func (this *Discovery) wait(interval time.Duration) bool {
  * Stop discovery
  */
 func (this *Discovery) Stop() {
-	this.stop <- true
+	this.stopOnce.Do(func() {
+		close(this.stop)
+	})
 }
 
 /**

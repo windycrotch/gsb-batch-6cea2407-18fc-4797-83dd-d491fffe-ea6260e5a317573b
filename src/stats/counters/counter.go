@@ -7,6 +7,7 @@ package counters
  */
 
 import (
+	"sync"
 	"time"
 
 	"github.com/yyyar/gobetween/core"
@@ -38,8 +39,11 @@ type BandwidthCounter struct {
 	/* Input channel for bandwidth deltas */
 	Traffic chan core.ReadWriteCount
 
-	/* Stop channel */
-	stop chan bool
+	/* Stop channel. Closed once by Stop. */
+	stop chan struct{}
+
+	/* Guarantees Stop() is idempotent */
+	stopOnce sync.Once
 
 	/* Output channel for bandwidth stats */
 	Out chan BandwidthStats
@@ -61,7 +65,18 @@ func NewBandwidthCounter(interval time.Duration, out chan BandwidthStats) *Bandw
 		RxTotalLast: 0,
 		Out:         out,
 		Traffic:     make(chan core.ReadWriteCount),
-		stop:        make(chan bool),
+		stop:        make(chan struct{}),
+	}
+}
+
+/**
+ * Push a traffic delta; drops it when the counter is stopping so
+ * producers never block on a counter whose loop has exited.
+ */
+func (this *BandwidthCounter) PushTraffic(rwc core.ReadWriteCount) {
+	select {
+	case this.Traffic <- rwc:
+	case <-this.stop:
 	}
 }
 
@@ -78,7 +93,8 @@ func (this *BandwidthCounter) Start() {
 			// Stop requested
 			case <-this.stop:
 				this.ticker.Stop()
-				close(this.Traffic)
+				// Traffic is not closed: PushTraffic selects on stop
+				// and other producers may still be in flight.
 				return
 
 				// New counting cycle
@@ -101,8 +117,13 @@ func (this *BandwidthCounter) Start() {
 					this.newTxRx = false
 				}
 
-				// Send results to out
-				this.Out <- this.BandwidthStats
+				// Send results to out, but never block shutdown on a
+				// consumer that has gone away.
+				select {
+				case this.Out <- this.BandwidthStats:
+				case <-this.stop:
+					return
+				}
 
 				// New traffic deltas available
 			case rwc := <-this.Traffic:
@@ -118,5 +139,7 @@ func (this *BandwidthCounter) Start() {
  * Stops bandwidth counter
  */
 func (this *BandwidthCounter) Stop() {
-	this.stop <- true
+	this.stopOnce.Do(func() {
+		close(this.stop)
+	})
 }
