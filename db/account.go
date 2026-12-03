@@ -246,6 +246,23 @@ func (s *store) UpdateAccountLastActivity(uuid []byte) error {
 }
 
 func (s *store) UpdateAccountStats(uuid []byte, stats defs.GameStats, voucherCounts map[string]int) error {
+	query, args, err := buildAccountStatsQuery(uuid, stats, voucherCounts)
+	if err != nil {
+		return err
+	}
+
+	_, err = handle.Exec(query, args...)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// buildAccountStatsQuery builds the upsert query and arguments used by
+// UpdateAccountStats. It is shared by the standalone store method and the
+// transaction-scoped save-sync path so both write identical SQL.
+func buildAccountStatsQuery(uuid []byte, stats defs.GameStats, voucherCounts map[string]int) (string, []interface{}, error) {
 	var columns = []string{"playTime", "battles", "classicSessionsPlayed", "sessionsWon", "highestEndlessWave", "highestLevel", "pokemonSeen", "pokemonDefeated", "pokemonCaught", "pokemonHatched", "eggsPulled", "regularVouchers", "plusVouchers", "premiumVouchers", "goldenVouchers"}
 
 	var statCols []string
@@ -253,13 +270,13 @@ func (s *store) UpdateAccountStats(uuid []byte, stats defs.GameStats, voucherCou
 
 	m, ok := stats.(map[string]interface{})
 	if !ok {
-		return fmt.Errorf("expected map[string]interface{}, got %T", stats)
+		return "", nil, fmt.Errorf("expected map[string]interface{}, got %T", stats)
 	}
 
 	for k, v := range m {
 		value, ok := v.(float64)
 		if !ok {
-			return fmt.Errorf("expected float64, got %T", v)
+			return "", nil, fmt.Errorf("expected float64, got %T", v)
 		}
 
 		if slices.Contains(columns, k) {
@@ -314,12 +331,7 @@ func (s *store) UpdateAccountStats(uuid []byte, stats defs.GameStats, voucherCou
 		query += col + " = ?"
 	}
 
-	_, err := handle.Exec(query, statArgs...)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return query, statArgs, nil
 }
 
 func (s *store) SetAccountBanned(uuid []byte, banned bool) error {

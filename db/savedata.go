@@ -52,6 +52,38 @@ func (s *store) ReadSeedCompleted(uuid []byte, seed string) (bool, error) {
 	return count > 0, nil
 }
 
+func encodeSaveData(data any) ([]byte, error) {
+	buf := new(bytes.Buffer)
+
+	zw, err := zstd.NewWriter(buf)
+	if err != nil {
+		return nil, err
+	}
+
+	err = gob.NewEncoder(zw).Encode(data)
+	if err != nil {
+		return nil, err
+	}
+
+	err = zw.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	return buf.Bytes(), nil
+}
+
+func decodeSaveData(data []byte, dst any) error {
+	zr, err := zstd.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+
+	defer zr.Close()
+
+	return gob.NewDecoder(zr).Decode(dst)
+}
+
 func (s *store) ReadSystemSaveData(uuid []byte) (defs.SystemSaveData, error) {
 	var system defs.SystemSaveData
 
@@ -61,14 +93,7 @@ func (s *store) ReadSystemSaveData(uuid []byte) (defs.SystemSaveData, error) {
 		return system, err
 	}
 
-	zr, err := zstd.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return system, err
-	}
-
-	defer zr.Close()
-
-	err = gob.NewDecoder(zr).Decode(&system)
+	err = decodeSaveData(data, &system)
 	if err != nil {
 		return system, err
 	}
@@ -77,24 +102,12 @@ func (s *store) ReadSystemSaveData(uuid []byte) (defs.SystemSaveData, error) {
 }
 
 func (s *store) StoreSystemSaveData(uuid []byte, data defs.SystemSaveData) error {
-	buf := new(bytes.Buffer)
-
-	zw, err := zstd.NewWriter(buf)
+	buf, err := encodeSaveData(data)
 	if err != nil {
 		return err
 	}
 
-	err = gob.NewEncoder(zw).Encode(data)
-	if err != nil {
-		return err
-	}
-
-	err = zw.Close()
-	if err != nil {
-		return err
-	}
-
-	_, err = handle.Exec("REPLACE INTO systemSaveData (uuid, data, timestamp) VALUES (?, ?, UTC_TIMESTAMP())", uuid, buf.Bytes())
+	_, err = handle.Exec("REPLACE INTO systemSaveData (uuid, data, timestamp) VALUES (?, ?, UTC_TIMESTAMP())", uuid, buf)
 	if err != nil {
 		return err
 	}
@@ -120,14 +133,7 @@ func (s *store) ReadSessionSaveData(uuid []byte, slot int) (defs.SessionSaveData
 		return session, err
 	}
 
-	zr, err := zstd.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return session, err
-	}
-
-	defer zr.Close()
-
-	err = gob.NewDecoder(zr).Decode(&session)
+	err = decodeSaveData(data, &session)
 	if err != nil {
 		return session, err
 	}
@@ -146,24 +152,12 @@ func (s *store) GetLatestSessionSaveDataSlot(uuid []byte) (int, error) {
 }
 
 func (s *store) StoreSessionSaveData(uuid []byte, data defs.SessionSaveData, slot int) error {
-	buf := new(bytes.Buffer)
-
-	zw, err := zstd.NewWriter(buf)
+	buf, err := encodeSaveData(data)
 	if err != nil {
 		return err
 	}
 
-	err = gob.NewEncoder(zw).Encode(data)
-	if err != nil {
-		return err
-	}
-
-	err = zw.Close()
-	if err != nil {
-		return err
-	}
-
-	_, err = handle.Exec("REPLACE INTO sessionSaveData (uuid, slot, data, timestamp) VALUES (?, ?, ?, UTC_TIMESTAMP())", uuid, slot, buf.Bytes())
+	_, err = handle.Exec("REPLACE INTO sessionSaveData (uuid, slot, data, timestamp) VALUES (?, ?, ?, UTC_TIMESTAMP())", uuid, slot, buf)
 	if err != nil {
 		return err
 	}

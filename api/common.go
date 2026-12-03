@@ -51,12 +51,8 @@ func Init(mux *http.ServeMux) error {
 	mux.HandleFunc("GET /game/titlestats", handleGameTitleStats)
 	mux.HandleFunc("GET /game/classicsessioncount", handleGameClassicSessionCount)
 
-	// savedata
-	mux.HandleFunc("/savedata/session/{action}", handleSession)
-	mux.HandleFunc("/savedata/system/{action}", handleSystem)
-
-	// new session
-	mux.HandleFunc("POST /savedata/updateall", handleUpdateAll)
+	// savedata (session/system/updateall routes, with the production store)
+	defaultSavedataHandlers.RegisterRoutes(mux)
 
 	// daily
 	mux.HandleFunc("GET /daily/seed", handleDailySeed)
