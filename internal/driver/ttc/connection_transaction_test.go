@@ -364,3 +364,199 @@ func TestTransactionOperationErrors(t *testing.T) {
 		})
 	}
 }
+
+// TestTransactionEndTransportFailureInvalidatesConnection verifies that a
+// transport failure while sending the end operation or reading its response
+// returns an identifiable error and marks the connection invalid, so it
+// cannot return to the pool as reusable. The transaction stays registered
+// because the server never confirmed its end.
+func TestTransactionEndTransportFailureInvalidatesConnection(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		operation func(*transaction) error
+		setup     func(*mockStreamer)
+	}{
+		{name: "commit send", operation: (*transaction).Commit, setup: func(s *mockStreamer) { s.pushErr = errors.New("push failed") }},
+		{name: "commit flush", operation: (*transaction).Commit, setup: func(s *mockStreamer) { s.flushErr = errors.New("flush failed") }},
+		{name: "commit read", operation: (*transaction).Commit, setup: func(s *mockStreamer) { s.pullErr = errors.New("pull failed") }},
+		{name: "rollback send", operation: (*transaction).Rollback, setup: func(s *mockStreamer) { s.pushErr = errors.New("push failed") }},
+		{name: "rollback flush", operation: (*transaction).Rollback, setup: func(s *mockStreamer) { s.flushErr = errors.New("flush failed") }},
+		{name: "rollback read", operation: (*transaction).Rollback, setup: func(s *mockStreamer) { s.pullErr = errors.New("pull failed") }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			streamer := &mockStreamer{pullMsg: &mockOer{}}
+			conn := newTransactionTestConnection(streamer)
+			tt.setup(streamer)
+			tx := newTransaction(conn, context.Background())
+			tx.transactionState(transactionStartedServer)
+			conn.shelf.registerTransaction(tx)
+
+			if got := transactionErrorCode(t, tt.operation(tx)); got != oracleErrors.ErrorInTransaction {
+				t.Fatalf("error code = %s, want %s", got, oracleErrors.ErrorInTransaction)
+			}
+			if conn._isValid {
+				t.Fatal("transport failure during transaction end left the connection reusable")
+			}
+			if !conn.shelf.isInTransaction() {
+				t.Fatal("transaction unregistered without server confirmation of its end")
+			}
+		})
+	}
+}
+
+// TestTransactionEndFailureAfterServerEndKeepsConnectionUsable verifies that
+// when the server has already acknowledged the end of the transaction, a
+// failing end operation still returns an identifiable error but the
+// connection remains usable.
+func TestTransactionEndFailureAfterServerEndKeepsConnectionUsable(t *testing.T) {
+	t.Parallel()
+	streamer := &mockStreamer{pullMsg: &mockOer{}}
+	conn := newTransactionTestConnection(streamer)
+
+	tx, err := conn.BeginTx(context.Background(), driver.TxOptions{})
+	if err != nil {
+		t.Fatalf("BeginTx returned error: %v", err)
+	}
+	// The server acknowledges the end of the transaction through the
+	// end-of-call status path before the client end operation runs.
+	inactiveMessage := &tTIoer{_supportsEndOfCallStatus: true, eocStatus: &endOfCallStatus{}}
+	if _, err := conn._handleEndOfCallStatus(inactiveMessage, nil); err != nil {
+		t.Fatalf("inactive end-of-call status failed: %v", err)
+	}
+	if conn.shelf.isInTransaction() {
+		t.Fatal("server end-of-call status left the transaction registered")
+	}
+
+	streamer.pullErr = errors.New("pull failed")
+	if got := transactionErrorCode(t, tx.Commit()); got != oracleErrors.ErrorInTransaction {
+		t.Fatalf("error code = %s, want %s", got, oracleErrors.ErrorInTransaction)
+	}
+	if !conn._isValid {
+		t.Fatal("connection invalidated although the server already ended the transaction")
+	}
+}
+
+// TestConnectionBeginTxRejectedInEveryActiveState verifies that a second
+// BeginTx returns AlreadyInTransaction without queueing another start message
+// while the transaction is in any non-terminal state: start queued but not
+// sent, start acknowledged by the server, and end sent but not confirmed.
+func TestConnectionBeginTxRejectedInEveryActiveState(t *testing.T) {
+	t.Parallel()
+	states := []struct {
+		name  string
+		state transactionState
+	}{
+		{name: "start queued but not sent", state: transactionStartedClient},
+		{name: "start acknowledged by server", state: transactionStartedServer},
+		{name: "end sent but not confirmed", state: transactionEndedClient},
+	}
+	for _, tt := range states {
+		t.Run(tt.name, func(t *testing.T) {
+			streamer := &mockStreamer{pullMsg: &mockOer{}}
+			conn := newTransactionTestConnection(streamer)
+
+			if _, err := conn.BeginTx(context.Background(), driver.TxOptions{}); err != nil {
+				t.Fatalf("BeginTx returned error: %v", err)
+			}
+			conn.shelf.getTransaction().transactionState(tt.state)
+			pushed := streamer.pushedMsg.Len()
+
+			_, err := conn.BeginTx(context.Background(), driver.TxOptions{})
+			if got := transactionErrorCode(t, err); got != oracleErrors.AlreadyInTransaction {
+				t.Fatalf("error code = %s, want %s", got, oracleErrors.AlreadyInTransaction)
+			}
+			if streamer.pushedMsg.Len() != pushed {
+				t.Fatal("second BeginTx queued another start message")
+			}
+		})
+	}
+}
+
+// TestConnectionReuseAfterTransactionEnd verifies that once the server
+// confirms the end of the transaction, the connection starts a new
+// transaction with a fresh deferred start message.
+func TestConnectionReuseAfterTransactionEnd(t *testing.T) {
+	t.Parallel()
+	streamer := &mockStreamer{pullMsg: &mockOer{}}
+	conn := newTransactionTestConnection(streamer)
+
+	tx, err := conn.BeginTx(context.Background(), driver.TxOptions{})
+	if err != nil {
+		t.Fatalf("BeginTx returned error: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit returned error: %v", err)
+	}
+	// The server confirms the end of the transaction through the end-of-call
+	// status path.
+	inactiveMessage := &tTIoer{_supportsEndOfCallStatus: true, eocStatus: &endOfCallStatus{}}
+	if _, err := conn._handleEndOfCallStatus(inactiveMessage, nil); err != nil {
+		t.Fatalf("inactive end-of-call status failed: %v", err)
+	}
+	if conn.shelf.isInTransaction() {
+		t.Fatal("server end-of-call status left the transaction registered")
+	}
+
+	streamer.pushedMsg.Init()
+	streamer.pullCalled = false
+	if _, err := conn.BeginTx(context.Background(), driver.TxOptions{}); err != nil {
+		t.Fatalf("BeginTx after transaction end returned error: %v", err)
+	}
+	assertDeferredTransactionStart(t, streamer, driver.TxOptions{})
+}
+
+// newReturnPathTestConnection creates a connection with request-boundary
+// callbacks installed, ready to exercise the connection return path through
+// IsValid.
+func newReturnPathTestConnection(streamer *mockStreamer) *connection {
+	conn := newTransactionTestConnection(streamer)
+	conn.sessCtx = common.NewSessionContext()
+	conn.ns = &mockNetworkSession{inband: false}
+	callbacks := buildRequestBoundaryCallbacks(conn)
+	conn.initializeRequestBoundaryCallbacks(callbacks.requestStartCallbacks, callbacks.requestEndCallbacks)
+	return conn
+}
+
+// TestConnectionReturnRollbackTransportFailureInvalidatesConnection verifies
+// that a transport failure of the rollback run by the request-end callback
+// goes through the same invalidation judgment as a client-initiated end
+// operation: the connection must not return to the pool as reusable.
+func TestConnectionReturnRollbackTransportFailureInvalidatesConnection(t *testing.T) {
+	t.Parallel()
+	streamer := &mockStreamer{pullErr: errors.New("pull failed")}
+	conn := newReturnPathTestConnection(streamer)
+	tx := newTransaction(conn, context.Background())
+	tx.transactionState(transactionStartedServer)
+	conn.shelf.registerTransaction(tx)
+
+	if conn.IsValid() {
+		t.Fatal("connection returned to the pool although the rollback of its active transaction failed")
+	}
+	if !conn.shelf.isInTransaction() {
+		t.Fatal("transaction unregistered without server confirmation of its end")
+	}
+}
+
+// TestConnectionReturnSkipsRollbackWhenServerEndedTransaction verifies that
+// the request-end callback does not send an abort when the server has already
+// acknowledged the end of the transaction, even if the transaction is still
+// registered locally.
+func TestConnectionReturnSkipsRollbackWhenServerEndedTransaction(t *testing.T) {
+	t.Parallel()
+	streamer := &mockStreamer{pullMsg: &mockOer{}}
+	conn := newReturnPathTestConnection(streamer)
+	tx := newTransaction(conn, context.Background())
+	conn.shelf.registerTransaction(tx)
+	// The server acknowledged the end of the transaction but the local
+	// registration has not been cleaned up yet.
+	tx.transactionState(transactionEndedServer)
+
+	if !conn.IsValid() {
+		t.Fatal("connection invalidated although the server already ended the transaction")
+	}
+	if streamer.pushCalled {
+		t.Fatal("request-end callback sent an abort for a transaction the server already ended")
+	}
+}

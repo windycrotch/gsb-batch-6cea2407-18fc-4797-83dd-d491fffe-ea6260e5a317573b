@@ -200,11 +200,11 @@ func (c *connection) runTransactionEndingOperation(ctx context.Context, operatio
 	// push and flush the message
 	if err := stmr.Push(ctx, msg); err != nil {
 		common.Odl.Warn("Error pushing OTXEN message", "error", err)
-		return common.NewOracleError(oracleErrors.StreamerWriteError, err)
+		return c.transactionEndTransportError(transaction, oracleErrors.StreamerWriteError, err)
 	}
 	if err := stmr.Flush(ctx); err != nil {
 		common.Odl.Warn("Error flushing OTXEN message", "error", err)
-		return common.NewOracleError(oracleErrors.StreamerWriteError, err)
+		return c.transactionEndTransportError(transaction, oracleErrors.StreamerWriteError, err)
 	}
 
 	// register message specific RPA
@@ -218,7 +218,7 @@ func (c *connection) runTransactionEndingOperation(ctx context.Context, operatio
 		retMsg, err := stmr.Pull(ctx, TTIRPA, TTIOER, TTISTA)
 		if err != nil {
 			common.Odl.Warn("Error pulling OTXEN response", "error", err)
-			return common.NewOracleError(oracleErrors.StreamerReadError, err)
+			return c.transactionEndTransportError(transaction, oracleErrors.StreamerReadError, err)
 		}
 
 		switch retMsg.GetMsgCode() {
@@ -235,6 +235,30 @@ func (c *connection) runTransactionEndingOperation(ctx context.Context, operatio
 			return nil
 		}
 	}
+}
+
+// transactionEndTransportError handles a transport failure while sending a
+// transaction-end operation or reading its response. After such a failure the
+// server-side transaction state is unknown: the end operation may or may not
+// have reached the server, and the response stream may be desynchronized. The
+// connection must therefore not return to the pool as reusable unless the
+// server has already acknowledged the end of the transaction. This judgment is
+// shared by Commit, Rollback, and the rollback run by the request-end callback
+// before the connection is returned to the pool.
+//
+// Parameters:
+//   - transaction: Transaction whose server acknowledgment is checked.
+//   - code: Oracle error code identifying the failed transport phase.
+//   - err: Underlying transport error.
+//
+// Returns:
+//   - error: Oracle error wrapping the transport failure.
+func (c *connection) transactionEndTransportError(transaction oracleTx, code oracleErrors.ErrorCode, err error) error {
+	if transaction != nil && transaction.currentTransactionState() != transactionEndedServer {
+		common.Odl.Warn("Transaction end operation failed during transport, invalidating connection", "error", err)
+		c._isValid = false
+	}
+	return common.NewOracleError(code, err)
 }
 
 // addRollbackEndRequestCallback registers a request-end callback that rolls back
