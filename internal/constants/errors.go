@@ -24,4 +24,13 @@ const (
 
 	// ContractsNotAvailableError indicates that the data contract files are missing on the server.
 	ContractsNotAvailableError = "Data contracts are not available"
+
+	// SnapshotNotAvailableError indicates that no publish snapshot has been built successfully yet.
+	SnapshotNotAvailableError = "Publish snapshot is not available"
+
+	// RefreshInProgressError indicates that a snapshot refresh is already running when another refresh is requested.
+	RefreshInProgressError = "A snapshot refresh is already in progress"
+
+	// RefreshFailedError indicates that a snapshot refresh failed and the previous snapshot is still being served.
+	RefreshFailedError = "Snapshot refresh failed; the previous snapshot remains active"
 )

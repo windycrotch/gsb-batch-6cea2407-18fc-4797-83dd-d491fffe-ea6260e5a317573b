@@ -9,10 +9,13 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/scribe-org/scribe-server/api/handlers"
+	"github.com/scribe-org/scribe-server/api/snapshot"
 	"github.com/scribe-org/scribe-server/api/validators"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
@@ -49,6 +52,17 @@ func captureLog(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
+// writeServerContractDir creates a contracts directory usable for a startup snapshot.
+func writeServerContractDir(t *testing.T) string {
+	t.Helper()
+
+	dir := filepath.Join(t.TempDir(), "contracts")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "en.yaml"), []byte("nouns: {}\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "de.yaml"), []byte("nouns: {}\n"), 0o600))
+	return dir
+}
+
 // serverRun records how the server was run.
 type serverRun struct {
 	router *gin.Engine
@@ -67,10 +81,17 @@ func stubServer(t *testing.T, languages []string, languagesErr, runErr error) *s
 	setViper(t, "GIN_MODE", "test")
 	setViper(t, "hostPort", "8099")
 	setViper(t, "fileSystem", filepath.Join(t.TempDir(), "missing"))
+	setViper(t, "contractsDir", filepath.Join(t.TempDir(), "missing"))
 
 	run := &serverRun{}
 	replace(t, &initDatabase, func() error { return nil })
 	replace(t, &getAvailableLanguages, func() ([]string, error) { return languages, languagesErr })
+	replace(t, &buildInitialSnapshot, func() snapshot.Result {
+		if languagesErr != nil {
+			return snapshot.Result{Status: snapshot.StatusFailed, Error: languagesErr}
+		}
+		return snapshot.Result{Status: snapshot.StatusRefreshed}
+	})
 	replace(t, &runServer, func(r *gin.Engine, addr string) error {
 		run.router, run.addr = r, addr
 		return runErr
@@ -86,6 +107,18 @@ func TestHandleRequests(t *testing.T) {
 	t.Run("starts the server with the router", func(t *testing.T) {
 		run := stubServer(t, []string{"de", "en"}, nil, nil)
 
+		// Publish a snapshot so the language validator is initialized from it.
+		manager := snapshot.NewManager(snapshot.Sources{
+			GetAvailableLanguages: func() ([]string, error) { return []string{"de", "en"}, nil },
+			GetLanguageDataTypes:  func(string) ([]string, error) { return []string{"nouns"}, nil },
+			GetLanguageVersions: func(string) (map[string]string, error) {
+				return map[string]string{"nouns_last_modified": "2026-10-20"}, nil
+			},
+			ContractsDir: writeServerContractDir(t),
+		})
+		require.Equal(t, snapshot.StatusRefreshed, manager.Refresh().Status)
+		replace(t, &handlers.SnapshotManager, manager)
+
 		HandleRequests()
 
 		assert.Empty(t, run.fatal)
@@ -98,6 +131,7 @@ func TestHandleRequests(t *testing.T) {
 			routes[route.Path] = true
 		}
 		assert.True(t, routes["/api/v1/contracts"])
+		assert.True(t, routes["/api/v1/refresh"])
 		assert.True(t, routes["/swagger/*any"])
 
 		// The available languages are used to validate language codes.

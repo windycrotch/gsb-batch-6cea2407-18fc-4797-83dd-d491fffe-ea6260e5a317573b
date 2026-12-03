@@ -26,7 +26,7 @@ const docTemplate = `{
     "paths": {
         "/api/v1/contracts": {
             "get": {
-                "description": "Returns a language's contract as JSON ({lang}.json), or a zip of all contracts (scribe_data_contracts.zip) without 'lang'.",
+                "description": "Returns a language's contract as JSON, or a byte-stable zip of all contracts built from the publish snapshot.",
                 "consumes": [
                     "application/json"
                 ],
@@ -68,12 +68,6 @@ const docTemplate = `{
                     },
                     "404": {
                         "description": "Language not supported",
-                        "schema": {
-                            "$ref": "#/definitions/models.ErrorResponse"
-                        }
-                    },
-                    "500": {
-                        "description": "Failed to load contract files",
                         "schema": {
                             "$ref": "#/definitions/models.ErrorResponse"
                         }
@@ -129,8 +123,8 @@ const docTemplate = `{
                             "$ref": "#/definitions/models.ErrorResponse"
                         }
                     },
-                    "500": {
-                        "description": "Internal server error",
+                    "503": {
+                        "description": "No publish snapshot is available",
                         "schema": {
                             "$ref": "#/definitions/models.ErrorResponse"
                         }
@@ -261,10 +255,45 @@ const docTemplate = `{
                             "$ref": "#/definitions/models.AvailableLanguagesResponse"
                         }
                     },
-                    "500": {
-                        "description": "Internal server error occurred while fetching languages",
+                    "503": {
+                        "description": "No publish snapshot is available",
                         "schema": {
                             "$ref": "#/definitions/models.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/v1/refresh": {
+            "post": {
+                "description": "Rebuilds the immutable publish snapshot. Only one refresh runs at a time and failed refreshes keep the previous snapshot.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Snapshot"
+                ],
+                "summary": "Rebuild the publish snapshot",
+                "responses": {
+                    "200": {
+                        "description": "A new snapshot was published",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.RefreshSnapshotResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "A refresh is already in progress",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.RefreshSnapshotResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "The refresh failed and the previous snapshot remains active",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.RefreshSnapshotResponse"
                         }
                     }
                 }
@@ -331,6 +360,23 @@ const docTemplate = `{
         }
     },
     "definitions": {
+        "handlers.RefreshSnapshotResponse": {
+            "type": "object",
+            "properties": {
+                "error": {
+                    "description": "Error describes the collection failure when status is \"failed\".",
+                    "type": "string"
+                },
+                "snapshot_id": {
+                    "description": "SnapshotID is the sequence number of the published snapshot. It is zero\nwhen no new snapshot was published by this request.",
+                    "type": "integer"
+                },
+                "status": {
+                    "description": "Status is \"refreshed\", \"in_progress\" or \"failed\".",
+                    "type": "string"
+                }
+            }
+        },
         "models.AvailableLanguagesResponse": {
             "type": "object",
             "properties": {

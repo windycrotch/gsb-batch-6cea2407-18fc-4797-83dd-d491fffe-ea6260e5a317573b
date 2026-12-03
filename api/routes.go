@@ -22,6 +22,7 @@ func SetupRoutes(r *gin.Engine) {
 			v1.GET("/contracts", handlers.GetContracts)
 			v1.GET("/language-stats", handlers.GetLanguageStats)
 			v1.GET("/translations", handlers.GetTranslationData)
+			v1.POST("/refresh", handlers.RefreshSnapshot)
 		}
 	}
 }

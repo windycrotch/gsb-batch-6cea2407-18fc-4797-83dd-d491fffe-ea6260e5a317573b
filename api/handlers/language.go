@@ -4,21 +4,18 @@
 package handlers
 
 import (
-	"bytes"
-	"errors"
 	"fmt"
-	"io/fs"
 	"log"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/scribe-org/scribe-server/api/dbqueries"
+	"github.com/scribe-org/scribe-server/api/snapshot"
 	"github.com/scribe-org/scribe-server/api/validators"
 	"github.com/scribe-org/scribe-server/database"
 	"github.com/scribe-org/scribe-server/internal/constants"
 	"github.com/scribe-org/scribe-server/models"
-	"github.com/spf13/viper"
 )
 
 // MARK: Languages Endpoints
@@ -29,8 +26,26 @@ var (
 	getLanguageDataTypes  = database.GetLanguageDataTypes
 	getLanguageUpdatedAt  = database.GetLanguageUpdatedAt
 	getLanguageTableData  = dbqueries.GetLanguageTableData
-	getLanguageVersions   = database.GetLanguageVersions
 )
+
+// currentSnapshot returns the publish snapshot currently served by the
+// download endpoints. All three endpoints read from the same snapshot.
+func currentSnapshot() (*snapshot.Snapshot, error) {
+	return SnapshotManager.Current()
+}
+
+// requireSnapshot writes a 503 response and returns false when no publish
+// snapshot is available yet.
+func requireSnapshot(c *gin.Context) (*snapshot.Snapshot, bool) {
+	snap, err := currentSnapshot()
+	if err != nil {
+		log.Printf("No publish snapshot available: %v", err)
+		HandleError(c, http.StatusServiceUnavailable, constants.SnapshotNotAvailableError)
+		return nil, false
+	}
+
+	return snap, true
+}
 
 // GetAvailableLanguages returns a list of all supported languages and their available data types.
 //
@@ -40,27 +55,19 @@ var (
 // @Accept  json
 // @Produce  json
 // @Success 200 {object} models.AvailableLanguagesResponse "Successfully retrieved available languages"
-// @Failure 500 {object} models.ErrorResponse "Internal server error occurred while fetching languages"
+// @Failure 503 {object} models.ErrorResponse "No publish snapshot is available"
 // @Router /api/v1/languages [get]
 func GetAvailableLanguages(c *gin.Context) {
-	languages, err := getAvailableLanguages()
-	if err != nil {
-		log.Printf("Error fetching available languages: %v", err)
-		HandleError(c, http.StatusInternalServerError, constants.ErrorFetchingLanguages)
+	snap, ok := requireSnapshot(c)
+	if !ok {
 		return
 	}
 
-	var languageInfos []models.LanguageInfo
-	for _, lang := range languages {
-		dataTypes, err := getLanguageDataTypes(lang)
-		if err != nil {
-			log.Printf("Error fetching data types for %s: %v", lang, err)
-			continue
-		}
-
+	languageInfos := make([]models.LanguageInfo, 0, len(snap.Languages()))
+	for _, language := range snap.Languages() {
 		languageInfos = append(languageInfos, models.LanguageInfo{
-			Code:      lang,
-			DataTypes: dataTypes,
+			Code:      language.Code(),
+			DataTypes: language.DataTypes(),
 		})
 	}
 
@@ -170,7 +177,7 @@ func GetLanguageData(c *gin.Context) {
 // @Success 200 {object} models.LanguageVersionResponse "Successfully retrieved language version details"
 // @Failure 400 {object} models.ErrorResponse "Invalid language code"
 // @Failure 404 {object} models.ErrorResponse "Language not found"
-// @Failure 500 {object} models.ErrorResponse "Internal server error"
+// @Failure 503 {object} models.ErrorResponse "No publish snapshot is available"
 // @Router /api/v1/data-version/{lang} [get]
 func GetLanguageVersion(c *gin.Context) {
 	lang := c.Param("lang")
@@ -181,108 +188,23 @@ func GetLanguageVersion(c *gin.Context) {
 		return
 	}
 
-	// Check if language exists in database.
-	availableLanguages, err := getAvailableLanguages()
-	if err != nil {
-		log.Printf("Error checking available languages: %v", err)
-		HandleError(c, http.StatusInternalServerError, "Failed to check language availability")
+	snap, ok := requireSnapshot(c)
+	if !ok {
 		return
 	}
 
-	if !validators.IsLanguageSupported(lang, availableLanguages) {
+	language, supported := snap.Language(lang)
+	if !supported {
 		HandleError(c, http.StatusNotFound, fmt.Sprintf("Language '%s' not supported", lang))
-		return
-	}
-
-	// Get version information.
-	versions, err := getLanguageVersions(lang)
-	if err != nil {
-		log.Printf("Error fetching versions for %s: %v", lang, err)
-		HandleError(c, http.StatusInternalServerError, constants.ErrorFetchingLanguageVersions)
 		return
 	}
 
 	response := models.LanguageVersionResponse{
 		Language: lang,
-		Versions: versions,
+		Versions: language.Versions(),
 	}
 
 	HandleSuccess(c, response)
-}
-
-// MARK: Contracts Retrieval
-
-// GetContracts returns the data contract for a language as JSON, or a zip archive of all contracts.
-//
-// @Summary Retrieve data contracts
-// @Description Returns a language's contract as JSON ({lang}.json), or a zip of all contracts (scribe_data_contracts.zip) without 'lang'.
-// @Tags Contracts
-// @Accept  json
-// @Produce  json,application/zip
-// @Param lang query string false "Language code (ISO 639-1)" example(es)
-// @Success 200 {file} file "The language's contract as JSON, or a zip archive of all contracts"
-// @Header 200 {string} Content-Disposition "inline; filename={lang}.json, or attachment; filename=scribe_data_contracts.zip for all languages"
-// @Failure 400 {object} models.ErrorResponse "Invalid language code provided"
-// @Failure 404 {object} models.ErrorResponse "Language not supported"
-// @Failure 500 {object} models.ErrorResponse "Failed to load contract files"
-// @Failure 503 {object} models.ErrorResponse "Data contracts are not available"
-// @Router /api/v1/contracts [get]
-func GetContracts(c *gin.Context) {
-	lang := c.Query("lang")
-	contractsDir := viper.GetString("contractsDir")
-
-	if lang == "" {
-		contracts, err := loadAllContracts(contractsDir)
-		if err != nil {
-			handleContractsError(c, err)
-			return
-		}
-
-		var archive bytes.Buffer
-		if err := writeContractsZip(&archive, contracts); err != nil {
-			handleContractsError(c, fmt.Errorf("could not create contracts archive: %w", err))
-			return
-		}
-
-		HandleFileDownload(c, contractsArchiveDir+".zip", "application/zip", archive.Bytes())
-		return
-	}
-
-	if !validators.IsValidLanguageCode(lang) {
-		HandleError(c, http.StatusBadRequest, constants.InvalidLanguageCodeError)
-		return
-	}
-
-	availableLanguages, err := getAvailableLanguages()
-	if err != nil {
-		log.Printf("Error checking available languages: %v", err)
-		HandleError(c, http.StatusInternalServerError, "Failed to check language availability")
-		return
-	}
-
-	if !validators.IsLanguageSupported(lang, availableLanguages) {
-		HandleError(c, http.StatusNotFound, fmt.Sprintf("Language '%s' not supported", lang))
-		return
-	}
-
-	contract, err := loadContract(contractsDir, lang)
-	if err != nil {
-		handleContractsError(c, err)
-		return
-	}
-
-	HandleFileInline(c, lang+".json", "application/json; charset=utf-8", contract.json)
-}
-
-// handleContractsError sends a 503 if the contracts are missing and a 500 for other errors.
-func handleContractsError(c *gin.Context, err error) {
-	log.Printf("Error loading contracts: %v", err)
-	if errors.Is(err, fs.ErrNotExist) {
-		HandleError(c, http.StatusServiceUnavailable, constants.ContractsNotAvailableError)
-		return
-	}
-
-	HandleError(c, http.StatusInternalServerError, "Failed to load contracts")
 }
 
 // MARK: Translation Data Retrieval

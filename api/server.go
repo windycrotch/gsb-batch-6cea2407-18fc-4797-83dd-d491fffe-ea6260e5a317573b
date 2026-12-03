@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/scribe-org/scribe-server/api/handlers"
+	"github.com/scribe-org/scribe-server/api/snapshot"
 	"github.com/scribe-org/scribe-server/api/validators"
 	"github.com/scribe-org/scribe-server/database"
 	"github.com/spf13/viper"
@@ -29,6 +31,8 @@ var (
 	runServer             = func(r *gin.Engine, addr string) error { return r.Run(addr) }
 	resolveAbsPath        = filepath.Abs
 	fatalf                = log.Fatalf
+	// buildInitialSnapshot collects and publishes the first publish snapshot at startup.
+	buildInitialSnapshot = func() snapshot.Result { return handlers.SnapshotManager.Refresh() }
 )
 
 // HandleRequests sets up and starts the server.
@@ -39,6 +43,14 @@ func HandleRequests() {
 	if err := initDatabase(); err != nil {
 		fatalf("Failed to initialize database: %v", err)
 		return
+	}
+
+	// Build the initial publish snapshot. A failure isn't fatal: the endpoints
+	// report that no snapshot is available until an explicit refresh succeeds.
+	if result := buildInitialSnapshot(); result.Status != snapshot.StatusRefreshed {
+		if result.Error != nil {
+			log.Printf("Warning: Could not build the initial publish snapshot: %v", result.Error)
+		}
 	}
 
 	r, err := newRouter()
@@ -225,8 +237,18 @@ func startServer(r *gin.Engine) {
 		availableLanguages = []string{"unknown"}
 	}
 
-	// Initialize cached language validation map.
-	validators.InitLanguageValidator(availableLanguages)
+	// Prefer the languages collected into the published snapshot when it's
+	// available, so validation matches exactly what the endpoints serve.
+	if snap, snapErr := handlers.SnapshotManager.Current(); snapErr == nil {
+		snapshotLanguages := make([]string, 0, len(snap.Languages()))
+		for _, language := range snap.Languages() {
+			snapshotLanguages = append(snapshotLanguages, language.Code())
+		}
+		validators.InitLanguageValidator(snapshotLanguages)
+	} else {
+		// Initialize cached language validation map from the database directly.
+		validators.InitLanguageValidator(availableLanguages)
+	}
 
 	log.Printf("👀 Listening on port %s", hostPort)
 	log.Println("🚀 API Endpoints:")
@@ -236,6 +258,7 @@ func startServer(r *gin.Engine) {
 	log.Println("  ✅ GET /api/v1/data-version/:lang_iso 				- Get version info for a language")
 	log.Println("  ✅ GET /api/v1/language-stats?codes=fr,de         		- Get statistics for all or selected languages")
 	log.Println("  ✅ GET /api/v1/translations?source_lang=es&target_lang=en  	- Get translation data of target from source")
+	log.Println("  ✅ POST /api/v1/refresh              				- Rebuild the publish snapshot")
 	log.Printf("📊 Available languages: %v", availableLanguages)
 
 	if err := runServer(r, hostPort); err != nil {

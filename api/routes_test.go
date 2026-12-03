@@ -35,6 +35,7 @@ func TestSetupRoutes(t *testing.T) {
 			"GET /api/v1/contracts":          true,
 			"GET /api/v1/language-stats":     true,
 			"GET /api/v1/translations":       true,
+			"POST /api/v1/refresh":           true,
 		}, routes)
 	})
 
@@ -46,11 +47,16 @@ func TestSetupRoutes(t *testing.T) {
 
 	t.Run("404 for unsupported methods", func(t *testing.T) {
 		// Note: Gin returns a 404 rather than a 405 as HandleMethodNotAllowed isn't enabled.
-		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+		for _, method := range []string{http.MethodPut, http.MethodDelete} {
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, httptest.NewRequest(method, "/api/v1/languages", nil))
 			assert.Equal(t, http.StatusNotFound, rec.Code, method)
 		}
+
+		// POST is supported on /refresh but not on /languages.
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/languages", nil))
+		assert.Equal(t, http.StatusNotFound, rec.Code)
 	})
 
 	t.Run("redirects paths with a trailing slash", func(t *testing.T) {

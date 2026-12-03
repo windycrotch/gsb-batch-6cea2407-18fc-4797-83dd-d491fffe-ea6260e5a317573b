@@ -10,6 +10,21 @@ Scribe tries to follow [semantic versioning](https://semver.org/), a MAJOR.MINOR
 
 Emojis for the following are chosen based on [gitmoji](https://gitmoji.dev/).
 
+## Unreleased
+
+### ✨ Features
+
+- The language list, per-language data versions and data contracts are now published as a single immutable snapshot instead of being queried on every request.
+  - `/api/v1/languages`, `/api/v1/data-version/:lang` and `/api/v1/contracts` always read from the same snapshot, so a language's version and its contract can no longer come from different data batches.
+  - A `POST /api/v1/refresh` endpoint rebuilds the snapshot. Only one refresh runs at a time; concurrent requests receive a distinct `409` "in progress" result instead of queueing.
+  - A failed refresh (for example when the database is unavailable or the contracts directory is missing) keeps serving the previous snapshot unchanged and returns a distinct failure result, so languages never partially disappear and contract archives never become empty.
+  - The initial snapshot is collected at server startup.
+- The contracts zip archive is now built once from the snapshot's collected contracts with a fixed entry order and file names, so repeated requests for the same snapshot return byte-identical archives instead of re-scanning the contracts directory.
+
+### 🔒 Security
+
+- The snapshot-backed endpoints return `503` while no snapshot has been published successfully yet, rather than partially constructed responses.
+
 ## Scribe-Server 1.0.0
 
 ### 🚀 Deployment
