@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 /// A tree of zones indexed by origin name for fast zone lookup.
 /// Supports finding the most specific (longest matching) zone for a query name.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ZoneTree {
     zones: HashMap<DnsName, Zone>,
 }

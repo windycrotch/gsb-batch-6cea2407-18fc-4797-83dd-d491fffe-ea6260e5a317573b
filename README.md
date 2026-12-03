@@ -68,6 +68,12 @@ cargo build --release --features postgres
 ./target/release/rdns-control stats
 ./target/release/rdns-control flush-cache
 ./target/release/rdns-control flush-name example.com
+
+# Atomically reload authoritative zone files without restarting.
+# All-or-nothing: if any zone file is invalid, the running generation is
+# left untouched and the failing zone plus reason are reported as JSON.
+# SIGHUP triggers the same reload path.
+./target/release/rdns-control reload-zones
 ```
 
 ## Configuration

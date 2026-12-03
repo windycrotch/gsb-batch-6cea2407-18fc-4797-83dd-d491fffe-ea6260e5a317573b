@@ -1,3 +1,4 @@
+use crate::auth::ZoneReloader;
 use crate::cache::CacheStore;
 use crate::rpz::{BlockEvents, RpzEngine};
 use std::path::Path;
@@ -12,6 +13,9 @@ pub struct ControlServer {
     cache: CacheStore,
     rpz: Option<Arc<RpzEngine>>,
     events: Option<BlockEvents>,
+    /// Authoritative-zone reloader. When present, `reload-zones` triggers an
+    /// all-or-nothing catalog rebuild through the same path as SIGHUP.
+    zones: Option<ZoneReloader>,
 }
 
 impl ControlServer {
@@ -20,6 +24,7 @@ impl ControlServer {
             cache,
             rpz: None,
             events: None,
+            zones: None,
         }
     }
 
@@ -33,6 +38,13 @@ impl ControlServer {
     /// Builder: attach the block-event sink so `tail-blocks` can stream.
     pub fn with_events(mut self, events: BlockEvents) -> Self {
         self.events = Some(events);
+        self
+    }
+
+    /// Builder: attach the authoritative-zone reloader so `reload-zones`
+    /// can rebuild the zone catalog without a process restart.
+    pub fn with_zone_reloader(mut self, reloader: ZoneReloader) -> Self {
+        self.zones = Some(reloader);
         self
     }
 
@@ -104,6 +116,29 @@ impl ControlServer {
                     self.cmd_tail_blocks(&mut writer, n).await?;
                     return Ok(());
                 }
+                "reload-zones" => {
+                    // File I/O + parsing is blocking work; keep it off the
+                    // async runtime so other control connections and query
+                    // tasks aren't stalled while a large directory reloads.
+                    let Some(reloader) = self.zones.clone() else {
+                        writer
+                            .write_all(b"{\"ok\":false,\"error\":\"authoritative zones not configured\"}\n")
+                            .await?;
+                        return Ok(());
+                    };
+                    let response = tokio::task::spawn_blocking(move || reloader.reload())
+                        .await
+                        .map(Self::format_zone_reload)
+                        .unwrap_or_else(|e| {
+                            format!(
+                                "{{\"ok\":false,\"error\":{}}}",
+                                serde_json::Value::String(format!("reload task failed: {e}"))
+                            )
+                        });
+                    writer.write_all(response.as_bytes()).await?;
+                    writer.write_all(b"\n").await?;
+                    writer.flush().await?;
+                }
                 _ => {
                     let response = self.handle_command(trimmed);
                     writer.write_all(response.as_bytes()).await?;
@@ -128,6 +163,7 @@ impl ControlServer {
                 self.cmd_top_blocked(n)
             }
             "reload-rpz" => self.cmd_reload_rpz(),
+            "reload-zones" => self.cmd_reload_zones(),
             "flush" | "flush-cache" => self.cmd_flush_cache(),
             "flush-name" => {
                 if parts.len() < 2 {
@@ -241,6 +277,34 @@ impl ControlServer {
         }
     }
 
+    /// Synchronous reload used by both the in-process command dispatcher
+    /// (and its unit tests) and the async socket path, which wraps this in
+    /// `spawn_blocking`. Single formatting function keeps the wire
+    /// contract identical for the control CLI and SIGHUP-driven callers.
+    pub(crate) fn format_zone_reload(
+        result: Result<crate::auth::ReloadOutcome, crate::auth::ZoneLoadError>,
+    ) -> String {
+        match result {
+            Ok(outcome) => format!(
+                "{{\"ok\":true,\"zones\":{},\"elapsed_ms\":{}}}",
+                outcome.zones_loaded,
+                outcome.elapsed.as_millis()
+            ),
+            Err(e) => format!(
+                "{{\"ok\":false,\"zone\":{},\"error\":{}}}",
+                serde_json::Value::String(e.zone),
+                serde_json::Value::String(e.reason)
+            ),
+        }
+    }
+
+    fn cmd_reload_zones(&self) -> String {
+        match &self.zones {
+            Some(reloader) => Self::format_zone_reload(reloader.reload()),
+            None => "{\"ok\":false,\"error\":\"authoritative zones not configured\"}".to_string(),
+        }
+    }
+
     async fn cmd_watch(
         &self,
         writer: &mut tokio::net::unix::OwnedWriteHalf,
@@ -337,6 +401,7 @@ impl ControlServer {
          tail-blocks [N]   - Replay last N block events then live-tail (JSONL)\n\
          top-blocked [N]   - Top N blocked qnames (JSON)\n\
          reload-rpz        - Rebuild RPZ state from disk\n\
+         reload-zones      - Atomically reload authoritative zone files (JSON)\n\
          flush-cache       - Flush all cache entries\n\
          flush-name <n>    - Flush cache entries for a domain\n\
          ping              - Liveness check\n\
@@ -450,5 +515,102 @@ mod tests {
         let out = server.handle_command("top-blocked 10");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["items"].as_array().unwrap().len(), 0);
+    }
+
+    fn zone_body(origin: &str, ip: &str) -> String {
+        format!(
+            "$TTL 3600\n\
+             @ IN SOA ns1.{0}. admin.{0}. 1 3600 900 604800 300\n\
+             @ IN NS ns1.{0}.\n\
+             @ IN A {1}\n\
+             ns1 IN A 192.0.2.1\n",
+            origin, ip
+        )
+    }
+
+    fn tempdir(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "rdns-control-test-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn reload_zones_without_reloader_is_diagnosed() {
+        let cache = CacheStore::new(1000, 60, 86400, 300);
+        let server = ControlServer::new(cache);
+        let out = server.handle_command("reload-zones");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(v["error"].as_str().unwrap().contains("not configured"));
+    }
+
+    #[test]
+    fn reload_zones_success_reports_count_and_elapsed() {
+        let dir = tempdir("ok");
+        std::fs::write(
+            dir.join("example.com.zone"),
+            zone_body("example.com", "1.1.1.1"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("other.net.zone"),
+            zone_body("other.net", "2.2.2.2"),
+        )
+        .unwrap();
+
+        let reloader = crate::auth::ZoneReloader::new(crate::auth::ZoneCatalog::new(), dir);
+        let cache = CacheStore::new(1000, 60, 86400, 300);
+        let server = ControlServer::new(cache).with_zone_reloader(reloader);
+
+        let out = server.handle_command("reload-zones");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["zones"], 2);
+        assert!(v["elapsed_ms"].is_number());
+    }
+
+    #[test]
+    fn reload_zones_failure_names_zone_and_keeps_old_data() {
+        let dir = tempdir("fail");
+        std::fs::write(
+            dir.join("example.com.zone"),
+            zone_body("example.com", "1.1.1.1"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("other.net.zone"),
+            zone_body("other.net", "2.2.2.2"),
+        )
+        .unwrap();
+
+        let catalog = crate::auth::ZoneCatalog::new();
+        let reloader = crate::auth::ZoneReloader::new(catalog.clone(), dir.clone());
+        let cache = CacheStore::new(1000, 60, 86400, 300);
+        let server = ControlServer::new(cache).with_zone_reloader(reloader);
+
+        // First reload publishes both zones.
+        let ok: serde_json::Value =
+            serde_json::from_str(&server.handle_command("reload-zones")).unwrap();
+        assert_eq!(ok["ok"], true);
+        assert_eq!(catalog.zone_count(), 2);
+
+        // Break one file.
+        std::fs::write(dir.join("other.net.zone"), "broken zone syntax\n").unwrap();
+        let bad: serde_json::Value =
+            serde_json::from_str(&server.handle_command("reload-zones")).unwrap();
+        assert_eq!(bad["ok"], false);
+        // Readable reason and the failing zone name.
+        assert!(bad["zone"].as_str().unwrap().contains("other.net"));
+        assert!(!bad["error"].as_str().unwrap().is_empty());
+        // Old generation still complete.
+        assert_eq!(catalog.zone_count(), 2);
+
+        std::fs::remove_dir_all(dir).ok();
     }
 }

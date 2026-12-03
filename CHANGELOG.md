@@ -4,6 +4,31 @@ All notable changes to rDNS are documented in this file. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Atomic, no-restart reload of authoritative zone files. The zone catalog is
+  now a lock-free snapshot (`arc-swap`): a reload parses every `*.zone` file
+  into a fresh tree and publishes it with one atomic pointer swap, so every
+  query always observes a single complete generation and an in-flight query
+  finishes against the generation it started on. Reloads are all-or-nothing —
+  if any zone file fails to parse, nothing is published and the previous
+  generation keeps serving, with the failing zone name and a readable reason
+  returned.
+- `reload-zones` control-socket command (and matching `rdns-control
+  reload-zones` CLI) returning JSON with the loaded zone count and elapsed
+  milliseconds; failures return `{"ok":false,"zone":...,"error":...}`.
+- SIGHUP now reloads authoritative zones through the same path as
+  `reload-zones`, sharing its failure semantics (RPZ reload behavior is
+  unchanged).
+- End-to-end tests covering a normal reload, a failed reload with old data
+  intact, concurrent queries interleaved with reloads, repair-and-recover
+  after a failure, repeated reloads, and SIGHUP.
+
+### Changed
+- Concurrent reloads are serialized; a later reload can never roll an earlier
+  successful generation back. Cache and RPZ behavior are unchanged.
+
 ## [1.19.0] - 2026-11-24
 
 ### Added

@@ -104,7 +104,10 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         (r, _) => r,
     };
 
-    // Create authoritative engine (used in authoritative and both modes)
+    // Create authoritative engine (used in authoritative and both modes).
+    // The catalog is owned by a ZoneReloader shared with the control socket
+    // and the SIGHUP handler, so every runtime reload uses one atomic path.
+    let mut zone_reloader: Option<crate::auth::ZoneReloader> = None;
     let auth_engine = match cfg.server.mode {
         ServerMode::Authoritative | ServerMode::Both => {
             let catalog = ZoneCatalog::new();
@@ -113,6 +116,10 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 AuthSource::ZoneFiles => {
                     let count = catalog.load_directory(&cfg.authoritative.directory)?;
                     info!(zones = count, "Loaded zone files");
+                    zone_reloader = Some(crate::auth::ZoneReloader::new(
+                        catalog.clone(),
+                        cfg.authoritative.directory.clone(),
+                    ));
                 }
                 AuthSource::Database => {
                     if let Some(ref db_cfg) = cfg.authoritative.database {
@@ -225,11 +232,15 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     }
 
     // Start control socket (with RPZ + block events for stats-json / watch /
-    // tail-blocks / top-blocked / reload-rpz commands).
+    // tail-blocks / top-blocked / reload-rpz commands, and the zone reloader
+    // for the atomic reload-zones command).
     {
-        let control = crate::control::ControlServer::new(cache.clone())
+        let mut control = crate::control::ControlServer::new(cache.clone())
             .with_rpz(rpz_engine_arc.clone())
             .with_events(block_events.clone());
+        if let Some(reloader) = zone_reloader.clone() {
+            control = control.with_zone_reloader(reloader);
+        }
         let socket_path = cfg.control.socket.clone();
         handles.push(tokio::spawn(async move {
             if let Err(e) = control.serve(&socket_path).await {
@@ -239,7 +250,10 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         info!(path = %cfg.control.socket.display(), "Control socket started");
     }
 
-    // SIGHUP handler: rebuild RPZ state from disk without restarting.
+    // SIGHUP handler: rebuild RPZ state and authoritative zones from disk
+    // without restarting. Zone reloads go through the same ZoneReloader path
+    // as the control socket's reload-zones command, so the all-or-nothing
+    // failure semantics are identical for both triggers.
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -250,6 +264,32 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                     match rpz_for_sighup.reload_all() {
                         Ok(n) => info!(rules = n, "SIGHUP: RPZ reloaded"),
                         Err(e) => tracing::error!(error = %e, "SIGHUP: RPZ reload failed"),
+                    }
+                    if let Some(reloader) = &zone_reloader {
+                        // Blocking parse + swap on a thread owned by this
+                        // signal task; it never runs on the query path.
+                        let reloader = reloader.clone();
+                        let result = tokio::task::spawn_blocking(move || reloader.reload())
+                            .await
+                            .unwrap_or_else(|e| {
+                                Err(crate::auth::ZoneLoadError {
+                                    zone: String::new(),
+                                    path: None,
+                                    reason: format!("reload task failed: {e}"),
+                                })
+                            });
+                        match result {
+                            Ok(outcome) => info!(
+                                zones = outcome.zones_loaded,
+                                elapsed_ms = outcome.elapsed.as_millis() as u64,
+                                "SIGHUP: zone catalog reloaded"
+                            ),
+                            Err(e) => tracing::error!(
+                                zone = %e.zone,
+                                error = %e.reason,
+                                "SIGHUP: zone reload failed; serving previous generation"
+                            ),
+                        }
                     }
                 }
             }));

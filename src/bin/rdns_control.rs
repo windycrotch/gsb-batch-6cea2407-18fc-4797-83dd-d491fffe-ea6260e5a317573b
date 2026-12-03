@@ -22,6 +22,10 @@ enum Command {
     FlushCache,
     /// Flush cache entries for a specific domain
     FlushName { name: String },
+    /// Atomically reload authoritative zone files without restarting
+    ReloadZones,
+    /// Rebuild RPZ policy zones from disk
+    ReloadRpz,
     /// Ping the server
     Ping,
     /// Show server version
@@ -35,6 +39,8 @@ fn main() {
         Command::Stats => "stats".to_string(),
         Command::FlushCache => "flush-cache".to_string(),
         Command::FlushName { name } => format!("flush-name {}", name),
+        Command::ReloadZones => "reload-zones".to_string(),
+        Command::ReloadRpz => "reload-rpz".to_string(),
         Command::Ping => "ping".to_string(),
         Command::Version => "version".to_string(),
     };
