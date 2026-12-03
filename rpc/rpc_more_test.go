@@ -669,19 +669,43 @@ func TestServerSweep(t *testing.T) {
 	})
 }
 
+// expectStarted waits for the handler of a call with opnum op to run.
+func expectStarted(t *testing.T, started chan uint16, op uint16) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case got := <-started:
+			if got == op {
+				return
+			}
+		case <-time.After(50 * time.Millisecond):
+			if time.Now().After(deadline) {
+				t.Fatalf("no call with opnum %d started", op)
+			}
+		}
+	}
+}
+
 func TestServerHandlerTimeoutAndClose(t *testing.T) {
-	started := make(chan struct{}, 4)
+	started := make(chan uint16, 8)
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
 	var returned atomic.Int32
-	s, sc, peer := memServer(t, ServerOptions{HandlerTimeout: 50 * time.Millisecond, Workers: 1}, func(ctx context.Context, r *Request) ([]byte, error) {
+	s, sc, peer := memServer(t, ServerOptions{HandlerTimeout: 300 * time.Millisecond, Workers: 1}, func(ctx context.Context, r *Request) ([]byte, error) {
 		defer returned.Add(1)
-		started <- struct{}{}
+		started <- r.Header.OpNum
 		if r.Header.OpNum == 1 {
-			<-release
+			<-release // stuck past HandlerTimeout, ignoring the context
 		}
 		<-ctx.Done()
 		return nil, ctx.Err()
 	})
+	// The stuck handlers must end before the server's first Close, even
+	// when the test fails halfway (a cleanup registered now runs before
+	// the one memServer registered).
+	t.Cleanup(closeRelease)
 	// The handler's context ends after HandlerTimeout: a FAULT.
 	peer.sendPkt(s.LocalAddr(), reqHeader(NewRandomUUID(), 1), nil)
 	_, body, _ := expect(t, peer, TypeFault)
@@ -694,26 +718,50 @@ func TestServerHandlerTimeoutAndClose(t *testing.T) {
 	h := reqHeader(busy, 1)
 	h.OpNum = 1
 	peer.sendPkt(s.LocalAddr(), h, nil)
-	<-started
-	<-started
+	expectStarted(t, started, 1)
 	peer.sendPkt(s.LocalAddr(), h, nil)
-	peer.sendPkt(s.LocalAddr(), reqHeader(NewRandomUUID(), 1), nil)
+	queued := reqHeader(NewRandomUUID(), 1)
+	queued.OpNum = 2
+	peer.sendPkt(s.LocalAddr(), queued, nil)
 	waitFor(t, "retransmit", func() bool { return s.Stats().Retransmits == 1 && s.Stats().Requests == 3 })
 	ping := h
 	ping.Type = TypePing
 	peer.sendPkt(s.LocalAddr(), ping, nil)
 	expect(t, peer, TypeWorking)
-	// Close cancels the running handler and the waiting call; nothing is
-	// sent after it.
+	// The stuck call runs into HandlerTimeout: a FAULT, although its
+	// handler still runs, and the worker is free for the queued call,
+	// which runs into its own timeout. The two faults are answered by
+	// two goroutines, so their order is not fixed.
+	faults := map[UUID]bool{}
+	for range 2 {
+		rh, body, _ := expect(t, peer, TypeFault)
+		if binary.LittleEndian.Uint32(body) != StatusFaultUnspec {
+			t.Fatalf("fault %+v % x", rh, body)
+		}
+		faults[rh.Activity] = true
+	}
+	if !faults[busy] || !faults[queued.Activity] {
+		t.Fatalf("faults for %v, want %v and %v", faults, busy, queued.Activity)
+	}
+	// Close cancels the handler running then and drops the call waiting
+	// for a worker; nothing is sent after it.
+	closing := reqHeader(NewRandomUUID(), 1)
+	closing.OpNum = 1
+	peer.sendPkt(s.LocalAddr(), closing, nil)
+	expectStarted(t, started, 1) // the closing call's handler runs before Close
+	peer.sendPkt(s.LocalAddr(), reqHeader(NewRandomUUID(), 1), nil)
 	go func() {
 		time.Sleep(200 * time.Millisecond)
-		close(release)
+		closeRelease()
 	}()
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if returned.Load() != 2 {
-		t.Fatalf("%d handlers returned", returned.Load())
+	// The synchronized calls ran their handler and Close waited for
+	// them; the call that waited for a worker may have started during
+	// Close, but is never answered.
+	if got := returned.Load(); got < 3 {
+		t.Fatalf("%d handlers returned, want at least 3", got)
 	}
 	noPacket(t, peer)
 	if err := sc.Close(); err == nil {

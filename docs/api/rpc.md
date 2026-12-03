@@ -295,7 +295,9 @@ type Handler interface {
 
 Handler serves the calls of one interface. A returned \*Fault is sent as a FAULT (or REJECT); any other error as a FAULT with StatusFaultUnspec.
 
-The server runs each call of ServeRPC on a goroutine of its own and waits for it. A call that panics or ends its goroutine (runtime.Goexit) is answered with a FAULT with StatusFaultUnspec, whatever it had built: it grants nothing. The failure is logged and counted (ServerStats.HandlerFailures), the activity is answered and free for its next call, the worker is released, and the server goes on. What the handler changed before it failed stays changed: the server cannot undo it.
+The server runs each call of ServeRPC on a goroutine of its own. A call that panics or ends its goroutine (runtime.Goexit) is answered with a FAULT with StatusFaultUnspec, whatever it had built: it grants nothing. The failure is logged and counted (ServerStats.HandlerFailures), the activity is answered and free for its next call, the worker is released, and the server goes on. What the handler changed before it failed stays changed: the server cannot undo it.
+
+A handler is expected to return when its context ends, at the latest at HandlerTimeout. One that keeps running past it is answered with a FAULT anyway: the server stops waiting for it, its activity and worker are free for the next call, and its late result is discarded. Its goroutine ends only when it returns.
 
 ### type HandlerFunc
 
@@ -506,14 +508,19 @@ type ServerOptions struct {
 	// Zero means 64. A new activity beyond it is rejected with
 	// StatusServerTooBusy once no idle activity can be evicted.
 	MaxActivities int
-	// Workers bounds the handlers running at the same time; further
-	// complete requests wait for a worker (and are answered WORKING to a
-	// ping meanwhile). Zero means 8.
+	// Workers bounds the calls the server waits for at the same time;
+	// further complete requests wait for a worker (and are answered
+	// WORKING to a ping meanwhile). A handler that keeps running after
+	// its call was answered (see HandlerTimeout) does not hold a worker.
+	// Zero means 8.
 	Workers int
 	// ResponseTTL is how long a response is kept to answer a
 	// retransmitted request. Zero means 30 s.
 	ResponseTTL time.Duration
-	// HandlerTimeout bounds one handler call. Zero means 30 s.
+	// HandlerTimeout bounds one call, from its complete request to its
+	// answer. A handler still running then is answered with a FAULT with
+	// StatusFaultUnspec and its activity is free for its next call.
+	// Zero means 30 s.
 	HandlerTimeout time.Duration
 	// Logger receives diagnostics. nil logs nothing.
 	Logger profinet.Logger

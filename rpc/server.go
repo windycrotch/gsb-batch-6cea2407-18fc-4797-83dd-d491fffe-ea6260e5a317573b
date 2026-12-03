@@ -33,14 +33,19 @@ func (r *Request) Order() ByteOrder { return r.Header.Order() }
 // a FAULT (or REJECT); any other error as a FAULT with
 // StatusFaultUnspec.
 //
-// The server runs each call of ServeRPC on a goroutine of its own and
-// waits for it. A call that panics or ends its goroutine
-// (runtime.Goexit) is answered with a FAULT with StatusFaultUnspec,
-// whatever it had built: it grants nothing. The failure is logged and
-// counted (ServerStats.HandlerFailures), the activity is answered and
-// free for its next call, the worker is released, and the server goes on.
-// What the handler changed before it failed stays changed: the server
-// cannot undo it.
+// The server runs each call of ServeRPC on a goroutine of its own. A call
+// that panics or ends its goroutine (runtime.Goexit) is answered with a
+// FAULT with StatusFaultUnspec, whatever it had built: it grants nothing.
+// The failure is logged and counted (ServerStats.HandlerFailures), the
+// activity is answered and free for its next call, the worker is
+// released, and the server goes on. What the handler changed before it
+// failed stays changed: the server cannot undo it.
+//
+// A handler is expected to return when its context ends, at the latest at
+// HandlerTimeout. One that keeps running past it is answered with a FAULT
+// anyway: the server stops waiting for it, its activity and worker are
+// free for the next call, and its late result is discarded. Its goroutine
+// ends only when it returns.
 type Handler interface {
 	ServeRPC(ctx context.Context, req *Request) ([]byte, error)
 }
@@ -64,14 +69,19 @@ type ServerOptions struct {
 	// Zero means 64. A new activity beyond it is rejected with
 	// StatusServerTooBusy once no idle activity can be evicted.
 	MaxActivities int
-	// Workers bounds the handlers running at the same time; further
-	// complete requests wait for a worker (and are answered WORKING to a
-	// ping meanwhile). Zero means 8.
+	// Workers bounds the calls the server waits for at the same time;
+	// further complete requests wait for a worker (and are answered
+	// WORKING to a ping meanwhile). A handler that keeps running after
+	// its call was answered (see HandlerTimeout) does not hold a worker.
+	// Zero means 8.
 	Workers int
 	// ResponseTTL is how long a response is kept to answer a
 	// retransmitted request. Zero means 30 s.
 	ResponseTTL time.Duration
-	// HandlerTimeout bounds one handler call. Zero means 30 s.
+	// HandlerTimeout bounds one call, from its complete request to its
+	// answer. A handler still running then is answered with a FAULT with
+	// StatusFaultUnspec and its activity is free for its next call.
+	// Zero means 30 s.
 	HandlerTimeout time.Duration
 	// Logger receives diagnostics. nil logs nothing.
 	Logger profinet.Logger
@@ -97,6 +107,12 @@ type serverActivity struct {
 	resp     [][]byte
 	addr     net.Addr
 	lastSeen time.Time
+	// reqHash fingerprints the request being executed or answered, so a
+	// packet with its sequence number but other content is not taken for
+	// its retransmission.
+	reqHash uint64
+	// cancel ends the context of the call executing on the activity.
+	cancel context.CancelFunc
 	// touched orders the activities by their last use for eviction; the
 	// clock cannot, as two uses can share a timestamp on Windows.
 	touched uint64
@@ -303,6 +319,22 @@ func (s *Server) packet(addr net.Addr, h *Header, body []byte) {
 		s.mu.Unlock()
 	case TypeFack, TypeCancel:
 		if h.Type == TypeCancel {
+			// The client gave up on the call: stop waiting for its
+			// handler and free the activity for its next call. The
+			// handler's context is cancelled; what it does after that is
+			// its own, its late result is discarded.
+			s.mu.Lock()
+			if a := s.acts[h.Activity]; a != nil && a.seq == h.SeqNum && a.state == actExecuting && a.cancel != nil {
+				cancel := a.cancel
+				a.cancel = nil
+				a.state = actDone
+				a.resp = nil
+				s.touch(a)
+				s.mu.Unlock()
+				cancel()
+			} else {
+				s.mu.Unlock()
+			}
 			s.control(addr, h, TypeCancelAck, nil)
 		}
 	case TypeResponse, TypeFault, TypeWorking, TypeNoCall, TypeReject, TypeCancelAck:
@@ -323,6 +355,16 @@ func (s *Server) request(addr net.Addr, h *Header, body []byte) {
 			switch a.state {
 			case actDone:
 				resp := a.resp
+				// A packet with the call's sequence number but other
+				// content is not its retransmission: it must not get the
+				// cached response. (A fragmented packet is not compared:
+				// its content is spread over the fragments.)
+				if resp != nil && h.Flags1&FlagFrag == 0 && hashRequest(h, body) != a.reqHash {
+					s.mu.Unlock()
+					s.rejected.Add(1)
+					s.control(addr, h, TypeReject, s.status(h, StatusProtoError))
+					return
+				}
 				s.mu.Unlock()
 				s.retransmits.Add(1)
 				if resp != nil {
@@ -330,6 +372,12 @@ func (s *Server) request(addr net.Addr, h *Header, body []byte) {
 				}
 				return
 			case actExecuting:
+				if h.Flags1&FlagFrag == 0 && hashRequest(h, body) != a.reqHash {
+					s.mu.Unlock()
+					s.rejected.Add(1)
+					s.control(addr, h, TypeReject, s.status(h, StatusProtoError))
+					return
+				}
 				s.mu.Unlock()
 				s.retransmits.Add(1)
 				return
@@ -380,11 +428,15 @@ func (s *Server) request(addr net.Addr, h *Header, body []byte) {
 	}
 	a.state = actExecuting
 	a.asm = nil
+	a.reqHash = hashRequest(h, full)
 	reg, known := s.handlers[h.Iface]
+	ctx, cancel := context.WithTimeout(s.ctx, s.opts.HandlerTimeout)
+	a.cancel = cancel
 	s.mu.Unlock()
 
 	s.requests.Add(1)
 	if !known || h.IfaceVersion&0xFFFF != uint32(reg.major) {
+		cancel()
 		s.rejected.Add(1)
 		s.finish(h, a, s.faultPackets(h, true, StatusUnknownIf))
 		return
@@ -393,41 +445,60 @@ func (s *Server) request(addr net.Addr, h *Header, body []byte) {
 	// At most one call per activity executes, so the goroutines waiting
 	// for a worker are bounded by MaxActivities.
 	s.wg.Go(func() {
+		defer cancel()
 		select {
 		case s.sem <- struct{}{}:
-		case <-s.ctx.Done():
+		case <-ctx.Done():
+			s.abandon(h, a)
 			return
 		}
+		// The worker is released when the call is answered, not when the
+		// handler ends: one stuck past HandlerTimeout holds nothing.
 		defer func() { <-s.sem }()
-		ctx, cancel := context.WithTimeout(s.ctx, s.opts.HandlerTimeout)
-		defer cancel()
-		// The handler runs guarded: one that panics or calls
-		// runtime.Goexit would otherwise end the process, or end this
-		// worker before it answers and leave the activity executing for
-		// ever (its next call rejected as busy).
-		var out []byte
-		var err error
-		var pkts [][]byte
-		if gerr := guard.Call(func() { out, err = reg.handler.ServeRPC(ctx, req) }); gerr != nil {
-			s.failed.Add(1)
-			logx.Log(ctx, s.log, logx.Warn, "rpc: handler failed", "opnum", h.OpNum, "source", addr, "error", gerr)
-			pkts = s.faultPackets(h, false, StatusFaultUnspec)
-		} else if err != nil {
-			if f, ok := errors.AsType[*Fault](err); ok {
-				pkts = s.faultPackets(h, f.Reject, f.Status)
-			} else {
-				logx.Log(ctx, s.log, logx.Warn, "rpc: handler error", "opnum", h.OpNum, "source", addr, "error", err)
-				pkts = s.faultPackets(h, false, StatusFaultUnspec)
-			}
-		} else {
-			rh := s.responseHeader(h, TypeResponse)
-			var perr error
-			if pkts, perr = packets(rh, out, s.opts.MaxFragmentBody); perr != nil {
-				logx.Log(ctx, s.log, logx.Warn, "rpc: response not sent", "opnum", h.OpNum, "source", addr, "error", perr)
-				pkts = s.faultPackets(h, false, StatusFaultUnspec)
-			}
+		// The handler runs guarded and on a goroutine of its own, so the
+		// server stops waiting for it when the call's context ends: one
+		// that panics or calls runtime.Goexit is answered with a FAULT,
+		// and one stuck past HandlerTimeout is answered with a FAULT as
+		// well — its activity would otherwise stay executing for ever,
+		// its slot lost and its next call rejected as busy.
+		type outcome struct {
+			out  []byte
+			err  error
+			gerr error
 		}
-		s.finish(h, a, pkts)
+		res := make(chan outcome, 1)
+		s.wg.Go(func() {
+			var o outcome
+			o.gerr = guard.Call(func() { o.out, o.err = reg.handler.ServeRPC(ctx, req) })
+			res <- o
+		})
+		var pkts [][]byte
+		select {
+		case o := <-res:
+			switch {
+			case o.gerr != nil:
+				s.failed.Add(1)
+				logx.Log(ctx, s.log, logx.Warn, "rpc: handler failed", "opnum", h.OpNum, "source", addr, "error", o.gerr)
+				pkts = s.faultPackets(h, false, StatusFaultUnspec)
+			case o.err != nil:
+				if f, ok := errors.AsType[*Fault](o.err); ok {
+					pkts = s.faultPackets(h, f.Reject, f.Status)
+				} else {
+					logx.Log(ctx, s.log, logx.Warn, "rpc: handler error", "opnum", h.OpNum, "source", addr, "error", o.err)
+					pkts = s.faultPackets(h, false, StatusFaultUnspec)
+				}
+			default:
+				rh := s.responseHeader(h, TypeResponse)
+				var perr error
+				if pkts, perr = packets(rh, o.out, s.opts.MaxFragmentBody); perr != nil {
+					logx.Log(ctx, s.log, logx.Warn, "rpc: response not sent", "opnum", h.OpNum, "source", addr, "error", perr)
+					pkts = s.faultPackets(h, false, StatusFaultUnspec)
+				}
+			}
+			s.finish(h, a, pkts)
+		case <-ctx.Done():
+			s.abandon(h, a)
+		}
 	})
 }
 
@@ -457,18 +528,70 @@ func (s *Server) evictLocked() bool {
 	return found
 }
 
+// abandon ends a call whose context ended before its handler answered.
+// A call that ran into HandlerTimeout is answered with a FAULT and its
+// activity is free for its next call at once; a call cancelled by the
+// client was answered already (its CANCEL was acknowledged) and one ended
+// by Close needs no answer, so only the slot is released.
+func (s *Server) abandon(h *Header, a *serverActivity) {
+	if s.ctx.Err() != nil {
+		return // Close: no more replies
+	}
+	s.mu.Lock()
+	lost := a.seq == h.SeqNum && a.state == actExecuting
+	addr := a.addr
+	s.mu.Unlock()
+	if !lost {
+		return // cancelled by the client, or replaced
+	}
+	logx.Log(s.ctx, s.log, logx.Warn, "rpc: handler timeout", "opnum", h.OpNum, "source", addr)
+	s.finish(h, a, s.faultPackets(h, false, StatusFaultUnspec))
+}
+
+// finish answers the call of h on its activity. The answer goes out only
+// when the activity still waits for it: a call cancelled by the client or
+// answered already (a handler that ended after its timeout) gets no
+// second one, and Close ends all replies.
 func (s *Server) finish(h *Header, a *serverActivity, pkts [][]byte) {
 	s.mu.Lock()
 	addr := a.addr
-	if a.seq == h.SeqNum {
+	deliver := a.seq == h.SeqNum && a.state == actExecuting
+	if deliver {
 		a.state = actDone
 		a.resp = pkts
+		a.cancel = nil
 		s.touch(a)
 	}
 	s.mu.Unlock()
-	if s.ctx.Err() == nil {
+	if deliver && s.ctx.Err() == nil {
 		s.write(pkts, addr)
 	}
+}
+
+// hashRequest fingerprints a call so its retransmissions are recognized:
+// a packet with the call's sequence number but other content is not its
+// retransmission and must not get its cached response.
+func hashRequest(h *Header, body []byte) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	hash := uint64(offset64)
+	add := func(b []byte) {
+		for _, c := range b {
+			hash ^= uint64(c)
+			hash *= prime64
+		}
+	}
+	add(h.Object[:])
+	add(h.Iface[:])
+	var tmp [4]byte
+	binary.LittleEndian.PutUint32(tmp[:], h.IfaceVersion)
+	add(tmp[:])
+	binary.LittleEndian.PutUint16(tmp[:2], h.OpNum)
+	add(tmp[:2])
+	add(body)
+	return hash
 }
 
 // bootTime is the ServerBoot of a server started at t: its time in
