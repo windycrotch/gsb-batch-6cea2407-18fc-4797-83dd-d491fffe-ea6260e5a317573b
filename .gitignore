@@ -6,3 +6,6 @@ uv.lock
 .src/
 tmp/
 *.txt
+
+# shutdown-reliability sample build/artifacts
+examples/shutdown-reliability/work/

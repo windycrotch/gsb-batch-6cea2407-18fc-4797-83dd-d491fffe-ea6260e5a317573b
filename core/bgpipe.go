@@ -54,6 +54,16 @@ type Bgpipe struct {
 	wg_rread  sync.WaitGroup // stages that read from pipe R
 	has_lread bool           // any stage reads from pipe L?
 	has_rread bool           // any stage reads from pipe R?
+
+	// coordinated graceful shutdown. stopCh is closed as soon as a stop is
+	// requested (signal or natural end of input), so /ready and any gate can
+	// observe the stopping state; stopDone closes after the ordered stage
+	// teardown (drain + durable publish) has finished. stopOnce makes the
+	// sequence run exactly once, regardless of whether it was triggered by
+	// the signal handler or by Run() after Pipe.Wait().
+	stopCh   chan struct{}
+	stopDone chan struct{}
+	stopOnce sync.Once
 }
 
 // NewBgpipe creates a new bgpipe instance using given
@@ -61,6 +71,8 @@ type Bgpipe struct {
 func NewBgpipe(version string, repo ...map[string]NewStage) *Bgpipe {
 	b := &Bgpipe{Version: version}
 	b.Ctx, b.Cancel = context.WithCancelCause(context.Background())
+	b.stopCh = make(chan struct{})
+	b.stopDone = make(chan struct{})
 
 	// default logger
 	b.Logger = log.Output(zerolog.ConsoleWriter{
@@ -147,9 +159,12 @@ func (b *Bgpipe) Run() error {
 	b.Pipe.Start() // will call b.Start
 	b.Pipe.Wait()  // until error or all processing is done
 
-	// wait for all stages to finish
-	b.Cancel(ErrPipeFinished)
-	b.stopStages()
+	// Coordinated finalization: mark the pipeline as stopping first (so
+	// /ready reports not-ready and late gates can observe it), then run the
+	// ordered, drain-aware stage shutdown exactly once. The signal handler
+	// calls the same entry, so a Ctrl-C racing with natural EOF cannot run
+	// two competing teardowns or cancel contexts while write is draining.
+	b.RequestStop()
 
 	// any errors on the global context?
 	err := context.Cause(b.Ctx)
@@ -163,6 +178,48 @@ func (b *Bgpipe) Run() error {
 	}
 
 	return err
+}
+
+// Stopping reports whether a graceful shutdown has been requested and the
+// finalization sequence is in progress (or done). It is safe for concurrent
+// use and is consulted by /ready and by shutdown-aware stages.
+func (b *Bgpipe) Stopping() bool {
+	select {
+	case <-b.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// RequestStop requests the coordinated graceful shutdown and blocks until
+// the ordered stage teardown has completed. The first call runs the sequence;
+// concurrent and later calls wait for the same result. It is the single
+// entry point used by the OS signal handler, by Run() after the pipe finishes
+// naturally, and by tests that simulate a stop signal.
+//
+// The teardown stops producer stages first, which drains their inputs through
+// the pipeline (eg. limit -> write); only then are consumer stages stopped in
+// reverse order, so the write stage flushes and atomically publishes every
+// message limit allowed before its file is closed. The root context is
+// cancelled with ErrPipeFinished only after that barrier, so stage contexts
+// are not yanked while a drain is in flight.
+func (b *Bgpipe) RequestStop() {
+	b.stopOnce.Do(func() {
+		// publish the stopping state before any stage is touched
+		close(b.stopCh)
+
+		b.Info().Msg("stopping pipeline, draining in-flight messages...")
+		b.stopStages()
+
+		// All stages have stopped and their outputs are durable. Cancel the
+		// root context with the clean completion cause so Run() returns nil
+		// and the process can exit normally. A pre-existing fatal cause (eg.
+		// a stage Run error) is left intact by CancelCause semantics.
+		b.Cancel(ErrPipeFinished)
+		close(b.stopDone)
+	})
+	<-b.stopDone
 }
 
 // stopStages stops all stages, waiting for each to finish cleanly
@@ -182,10 +239,15 @@ func (b *Bgpipe) stopStages() {
 	}
 }
 
-// handleSignals listens for OS signals
+// handleSignals listens for OS signals and triggers the coordinated
+// graceful shutdown via RequestStop. The signal notification stays registered
+// for the whole shutdown: a repeated Ctrl-C/SIGTERM is logged instead of
+// restoring the default disposition (which would kill the process mid-drain
+// and leave a half-written file behind). The per-stage StopTimeout in
+// runStop bounds any stage that does not exit promptly.
 func (b *Bgpipe) handleSignals() {
-	// setup signal channel
-	ch := make(chan os.Signal, 1)
+	// setup signal channel (buffer 2 so a repeat signal is not dropped)
+	ch := make(chan os.Signal, 2)
 	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM, syscall.SIGPIPE)
 	defer signal.Stop(ch)
 
@@ -195,10 +257,11 @@ func (b *Bgpipe) handleSignals() {
 		case <-b.Ctx.Done():
 			return
 		case sig := <-ch:
-			signal.Reset() // NB: reset to default behavior after first signal
 			b.Warn().Stringer("signal", sig).Msg("signal received, stopping...")
-			b.stopStages() // NB: in order, so each stage drains into the next
-			return
+			// NB: RequestStop is idempotent and blocks until the ordered
+			// drain + file publish is complete; Run() calls it too after
+			// Pipe.Wait, so this is safe to race with natural EOF.
+			b.RequestStop()
 		}
 	}
 }

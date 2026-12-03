@@ -32,9 +32,23 @@ stage if you also want labeled, filter-based Prometheus counters.
 | `/` | Web dashboard: version, uptime, stage list, and links to the endpoints below |
 | `/metrics` | Prometheus text format, covering all stages and the Go runtime |
 | `/hc` | JSON health check (`status`, `version`, `stages`, `uptime`) -- a liveness probe: always 200 while bgpipe runs |
-| `/ready` | JSON readiness check: 200 once the BGP session is established (KEEPALIVE seen in both directions) and the RPKI cache, if used, has data; 503 otherwise -- a readiness probe for pipelines with a BGP session |
+| `/ready` | JSON readiness check: 200 once the BGP session is established (KEEPALIVE seen in both directions) and the RPKI cache, if used, has data; 503 otherwise -- a readiness probe for pipelines with a BGP session. The response includes `"stopping": true` (with HTTP 503) as soon as graceful shutdown starts (normal end of input or SIGINT/SIGTERM), while the pipeline drains in-flight messages and finalizes outputs; the process exits after that completes |
 | `/stage/<name>/` | Per-stage JSON summary, for stages that implement one (see [Per-stage routes](#per-stage-routes)) |
 | `/debug/pprof/` | Go pprof profiles, only mounted when `--pprof` is set |
+
+## Shutdown and durability
+
+When the input reaches EOF or the process receives SIGINT/SIGTERM (Ctrl-C), bgpipe runs a
+coordinated shutdown: it marks itself stopping (so `/ready` flips to not-ready), stops producer
+stages first and drains their inputs through the pipeline, then stops consumer stages in reverse
+order. For a `read → limit → write` pipeline this guarantees that the file published by `write`
+is exactly the message set `limit` finally allowed: the writer flushes and closes its compressor
+and file, and publishes the target by atomic rename from a unique `*.tmp` (except in `--append`
+and `--create` modes, which write the target directly but are fully flushed before exit). A
+repeated signal no longer restores the default immediate-kill disposition, so a second Ctrl-C
+cannot cut the drain short. See
+[`examples/shutdown-reliability`](https://github.com/bgpfix/bgpipe/tree/main/examples/shutdown-reliability)
+for a reproducible local demo and the `TestShutdown_*` Go tests.
 
 ## Authentication
 

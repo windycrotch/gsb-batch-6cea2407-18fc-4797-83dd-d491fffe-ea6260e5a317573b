@@ -8,10 +8,11 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bgpfix/bgpfix/bmp"
@@ -38,6 +39,15 @@ type Write struct {
 	wr  io.WriteCloser // current writer, can be gzip.Writer
 	n   int64          // number of bytes written to the current file
 	tmp string         // if fh is our .tmp file: its final path
+
+	// rotWg tracks detached close/publish goroutines for files rotated by
+	// --every. Run's final cleanup waits for them so every rotated file is
+	// fully closed and renamed before the stage is considered stopped.
+	rotWg sync.WaitGroup
+
+	// stopOnce guards OutputClose (channel close + callback blackhole),
+	// making Stop() safe against duplicate calls.
+	stopOnce sync.Once
 }
 
 var (
@@ -70,7 +80,10 @@ func (s *Write) Attach() error {
 	if len(s.fpath) == 0 {
 		return errors.New("path must be set")
 	}
-	s.fpath = path.Clean(s.fpath)
+	// NB: use path/filepath, not path: the target is a local OS path, and
+	// on Windows t.TempDir()/argv carry backslashes that path would treat
+	// as ordinary characters (breaking CreateTemp's pattern check).
+	s.fpath = filepath.Clean(s.fpath)
 	s.flags = os.O_CREATE | os.O_WRONLY
 
 	if k.Bool("append") {
@@ -103,7 +116,7 @@ func (s *Write) Attach() error {
 	case "zstd", "zst", "zstandard":
 		s.compress = ".zstd"
 	case "auto":
-		switch path.Ext(s.fpath) {
+		switch filepath.Ext(s.fpath) {
 		case ".bz2":
 			s.compress = ".bz2"
 		case ".gz":
@@ -191,7 +204,7 @@ func (s *Write) openFile() error {
 		}
 
 		// create parent directories if they don't exist
-		fdir := path.Dir(target)
+		fdir := filepath.Dir(target)
 		if err := os.MkdirAll(fdir, 0755); err != nil {
 			return fmt.Errorf("failed to create directories for %s: %w", target, err)
 		}
@@ -203,7 +216,7 @@ func (s *Write) openFile() error {
 		var err error
 		if fi, serr := os.Stat(target); s.flags&(os.O_APPEND|os.O_EXCL) != 0 || (serr == nil && !fi.Mode().IsRegular()) {
 			fh, err = os.OpenFile(target, s.flags, 0644)
-		} else if fh, err = os.CreateTemp(fdir, path.Base(target)+".*.tmp"); err == nil {
+		} else if fh, err = os.CreateTemp(fdir, filepath.Base(target)+".*.tmp"); err == nil {
 			fh.Chmod(0644)
 			s.tmp = target
 		}
@@ -296,11 +309,11 @@ func hasTimePlaceholder(p string) bool {
 func publishNew(src, dst string) (string, error) {
 	// split dst into base + format extension + compression extension
 	base, cext := dst, ""
-	switch e := path.Ext(base); e {
+	switch e := filepath.Ext(base); e {
 	case ".gz", ".bz2", ".zst", ".zstd":
 		base, cext = base[:len(base)-len(e)], e
 	}
-	fext := path.Ext(base)
+	fext := filepath.Ext(base)
 	if _, err := strconv.Atoi(strings.TrimPrefix(fext, ".")); err == nil {
 		fext = "" // NB: not a format, but eg. the end of $TIME
 	}
@@ -320,9 +333,16 @@ func (s *Write) Run() error {
 	bw := bufio.NewWriterSize(s.wr, 64*1024) // NB: s.wr opened in Prepare()
 	flush := time.NewTicker(100 * time.Millisecond)
 	defer flush.Stop()
+
+	// Finalization runs exactly once when Run returns, on the Run goroutine:
+	// flush the user-space buffer, close the compressor/file and publish the
+	// temp file by rename. We then wait for --every rotation closers so that
+	// files rotated just before shutdown are published too. This is the single
+	// place the current file handle is closed; no other goroutine writes it.
 	defer func() {
-		bw.Flush()
+		_ = bw.Flush()
 		s.closeFile(s.wr, s.fh, s.n, s.tmp)
+		s.rotWg.Wait()
 	}()
 
 	eio := s.eio
@@ -364,11 +384,35 @@ func (s *Write) Run() error {
 		return err
 	}
 
+	// drainQueued writes all buffers currently waiting on eio.Output without
+	// blocking. Used by the context-cancel fallback; the coordinated shutdown
+	// closes eio.Output via Stop(), which makes the main loop drain the
+	// channel to the last buffered buffer and then return via !ok.
+	drainQueued := func() error {
+		for {
+			select {
+			case bb, ok := <-eio.Output:
+				if !ok {
+					return nil
+				}
+				if err := writeBuf(bb); err != nil {
+					return err
+				}
+			default:
+				return context.Cause(s.Ctx)
+			}
+		}
+	}
+
 	for {
 		select {
 		case bb, ok := <-eio.Output:
 			if !ok {
-				return nil // output channel closed
+				// Output closed by Stop(): every buffered buffer is still
+				// delivered above (closed-channel receives return queued
+				// values first), so returning here triggers the deferred
+				// flush + atomic publish of the complete file.
+				return nil
 			}
 			if err := writeBuf(bb); err != nil {
 				return err
@@ -380,11 +424,17 @@ func (s *Write) Run() error {
 			}
 
 		case <-reload:
-			// close the current file
+			// close and publish the current file in a tracked goroutine, so
+			// Run's final cleanup can wait for it
 			if err := bw.Flush(); err != nil {
 				return err
 			}
-			go s.closeFile(s.wr, s.fh, s.n, s.tmp)
+			oldWr, oldFh, oldN, oldTmp := s.wr, s.fh, s.n, s.tmp
+			s.rotWg.Add(1)
+			go func() {
+				defer s.rotWg.Done()
+				s.closeFile(oldWr, oldFh, oldN, oldTmp)
+			}()
 
 			// signal that we need to open a new file
 			s.fh = nil
@@ -396,26 +446,21 @@ func (s *Write) Run() error {
 			}
 
 		case <-s.Ctx.Done():
-			// NB: on normal pipe completion, the context is cancelled after
-			// all messages have been queued on eio.Output - drain them first
-			for {
-				select {
-				case bb, ok := <-eio.Output:
-					if !ok {
-						return context.Cause(s.Ctx)
-					}
-					if err := writeBuf(bb); err != nil {
-						return err
-					}
-				default:
-					return context.Cause(s.Ctx)
-				}
-			}
+			// NB: in the coordinated shutdown Stop() closes eio.Output and
+			// the !ok branch above handles the drain. This branch is a
+			// fallback for a context cancelled without Stop() (eg. a fatal
+			// root-context cancel): sweep already-queued buffers so they are
+			// not lost, then let the deferred close/publish the file.
+			return drainQueued()
 		}
 	}
 }
 
 func (s *Write) Stop() error {
-	s.eio.OutputClose()
+	// Close the output channel and blackhole our callback exactly once;
+	// Run then drains the remaining buffers and publishes the file.
+	s.stopOnce.Do(func() {
+		s.eio.OutputClose()
+	})
 	return nil
 }

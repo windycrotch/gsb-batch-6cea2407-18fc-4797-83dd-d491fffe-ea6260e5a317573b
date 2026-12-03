@@ -53,9 +53,13 @@ func (b *Bgpipe) configureHTTP() error {
 		})
 	})
 	m.Get("/ready", func(w http.ResponseWriter, r *http.Request) {
-		// established = KEEPALIVE seen in both directions, and still running
-		// NB: one session per process: when it ends, the pipe stops and bgpipe exits
-		est := b.Pipe.R.LastAlive.Load() != 0 && b.Pipe.L.LastAlive.Load() != 0 && b.Pipe.Ctx.Err() == nil
+		// established = KEEPALIVE seen in both directions, and still running.
+		// NB: one session per process: when it ends, the pipe stops and bgpipe exits.
+		// The explicit Stopping() gate flips the probe to not-ready as soon as a
+		// shutdown (signal or end-of-input finalization) starts, while the drain
+		// and file publish are still in progress.
+		stopping := b.Stopping()
+		est := !stopping && b.Pipe.R.LastAlive.Load() != 0 && b.Pipe.L.LastAlive.Load() != 0 && b.Pipe.Ctx.Err() == nil
 		rpki := true
 		if b.Rpki != nil {
 			select {
@@ -68,7 +72,7 @@ func (b *Bgpipe) configureHTTP() error {
 		if !est || !rpki {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
-		json.NewEncoder(w).Encode(map[string]any{"ready": est && rpki, "established": est, "rpki": rpki})
+		json.NewEncoder(w).Encode(map[string]any{"ready": est && rpki, "established": est, "rpki": rpki, "stopping": stopping})
 	})
 	m.Get("/", b.httpDashboard)
 

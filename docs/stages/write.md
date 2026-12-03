@@ -34,6 +34,16 @@ After a crash, the leftover `.tmp` files are kept as-is for manual recovery. Par
 `--create`, and for targets that are not regular files (eg. `/dev/null` or a
 named pipe), data is written directly to the target instead.
 
+On a clean finish — end of input or a SIGINT/SIGTERM (Ctrl-C) — the pipeline
+drains in-flight messages through the preceding stages before `write` stops:
+the output buffer is flushed, any compressor is closed (so `.gz`/`.bz2`/
+`.zstd` files have their footer), and the `.tmp` is renamed to the target.
+Rotated files from `--every` are closed and published as part of the same
+shutdown barrier. The published file therefore contains exactly the messages
+the upstream `limit` stage allowed; a hard kill (or power loss) can still leave
+a `.tmp` behind, but never a partially written file at the final path in the
+default temp+rename mode.
+
 The output format is auto-detected from the file extension by default.
 For example, `output.json` selects JSON, `output.mrt` selects MRT.
 The known extensions are `.json`, `.jsonl` and `.txt` (JSON), `.mrt`, `.exa`

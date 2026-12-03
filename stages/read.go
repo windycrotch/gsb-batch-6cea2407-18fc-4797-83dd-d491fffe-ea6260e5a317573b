@@ -243,6 +243,12 @@ func (s *Read) Run() error {
 		err := s.eio.ReadStream(s.rd, s.parse)
 		s.closeFile()
 		if err != nil {
+			// Stop() closes the source (file/HTTP body) to unblock a pending
+			// read; the resulting "file already closed"/"closed network
+			// connection" error is part of a clean stop, not a pipeline failure.
+			if s.Ctx.Err() != nil {
+				return core.ErrStageStopped
+			}
 			return err
 		}
 	}
