@@ -315,3 +315,61 @@ func TestConnObserverNamed(t *testing.T) {
 		t.Fatalf("asked for %v", servers)
 	}
 }
+
+// TestConnObserverLateHijack checks that a connection hijacked once Terminate started is reported closed once
+// by its observer, though the server closed it at once: the handler returned, and net/http reports no close of
+// a hijacked connection.
+func TestConnObserverLateHijack(t *testing.T) {
+	obs := &observertest.ConnObserver{}
+	proceed := make(chan struct{})
+	hijack := HandlerAs[struct{}, struct{}](func() Handler[struct{}, struct{}] {
+		return func(ctx context.Context, _ struct{}) (struct{}, error) {
+			op, _ := operation.FromCtx(ctx)
+			<-proceed // Terminate starts first
+			conn, rw, err := http.NewResponseController(op.State.(*State).Writer).Hijack()
+			if err != nil {
+				return struct{}{}, err
+			}
+			_ = rw.Flush()
+			_, _ = conn.Read(make([]byte, 1)) // until the server closed it
+			return struct{}{}, nil
+		}
+	})
+	routes := append(testRoutes(), RouteConfig{Name: "late", Method: "GET", Path: "/late", Handler: hijack})
+	s := newTestServer(t, Config{Addr: freeAddr(t), Routes: routes}, obs.Provider())
+	served := startServer(t, s)
+
+	conn, err := net.Dial("tcp", s.cfg.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := io.WriteString(conn, "GET /late HTTP/1.1\r\nHost: test\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	terminated := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		terminated <- s.Terminate(ctx)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(proceed)
+
+	if err := <-terminated; err != nil {
+		t.Fatalf("terminate: %v", err)
+	}
+	states, _ := connStates(t, &obs.Conns, conn.LocalAddr().String())
+	n := 0
+	for _, st := range states {
+		if st == transport.ConnClosed {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d closed notifications, want 1: %v", n, states)
+	}
+	waitServed(t, served)
+}

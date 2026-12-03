@@ -105,13 +105,20 @@ func (h *server) Handler() http.Handler {
 }
 
 // Terminate closes State.Terminating, stops accepting connections and waits for the requests in flight to
-// finish, then for the handlers that hijacked their connection, such as for WebSockets, to return. When ctx
-// ends first, it returns ctx's error and leaves the remaining connections open, for App to Kill the server.
+// finish, then for the handlers that hijacked their connection, such as for WebSockets, to return. A connection
+// hijacked once Terminate started is closed at once: it began after Shutdown stopped accepting requests, so
+// waiting for its handler would hold the termination until ctx. When ctx ends first, it returns ctx's error and
+// leaves the remaining connections open, for App to Kill the server.
 func (h *server) Terminate(ctx context.Context) error {
-	h.terminateOnce.Do(func() { close(h.terminating) })
+	h.terminateOnce.Do(func() {
+		h.hijacks.drain()
+		close(h.terminating)
+	})
 	if err := h.s.Shutdown(ctx); err != nil {
 		return fmt.Errorf("http: shutdown: %w", err)
 	}
+	// Nothing can hijack after Shutdown returned, so only the handlers of connections hijacked before it started
+	// are left, and they return on their own.
 	if err := h.hijacks.wait(ctx); err != nil {
 		return fmt.Errorf("http: hijacked connections: %w", err)
 	}
@@ -222,16 +229,30 @@ func (h *server) createHandler(route resolvedRoute) http.HandlerFunc {
 
 // hijacks tracks the handlers that hijacked their connection, such as for WebSockets, until they return:
 // http.Server.Shutdown forgets a connection once it is hijacked, and Close does not close it.
+//
+// Terminate, which may run more than once, and Kill, which may run concurrently with it, share the state under
+// mu: starting to drain, closing a hijacked connection, and reporting it returned. hijackedConn.closed makes a
+// connection close once, and the delete in done makes it reported once.
 type hijacks struct {
 	mu sync.Mutex
 	// conns holds the connection of every handler that hijacked one and has not returned, nil while net/http
 	// hijacks it.
-	conns map[*ResponseRecorder]net.Conn
+	conns map[*ResponseRecorder]*hijackedConn
 	// idle is closed when conns becomes empty, once wait waits for it.
 	idle   chan struct{}
 	killed bool
+	// draining is set when Terminate starts: a connection hijacked from then on began after Shutdown stopped
+	// accepting requests, so it is closed at once instead of being waited for.
+	draining bool
 	// state, when set, is told when the handler of a hijacked connection returned.
 	state transport.IConnStateObserver
+}
+
+// hijackedConn is the connection of a handler that hijacked one. closed reports whether the server closed it,
+// by drain or kill, so that it is closed once.
+type hijackedConn struct {
+	conn   net.Conn
+	closed bool
 }
 
 // start registers the handler of w before net/http hijacks its connection. Shutdown stops waiting for the
@@ -240,19 +261,35 @@ func (h *hijacks) start(w *ResponseRecorder) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.conns == nil {
-		h.conns = make(map[*ResponseRecorder]net.Conn)
+		h.conns = make(map[*ResponseRecorder]*hijackedConn)
 	}
-	h.conns[w] = nil
+	h.conns[w] = &hijackedConn{}
 }
 
-// hijacked records the connection the handler of w hijacked. The server may have been killed while net/http
-// hijacked it, and then it is closed at once.
+// hijacked records the connection the handler of w hijacked. The server may have been killed, or may have
+// started draining, while net/http hijacked it, and then it is closed at once. A handler that hijacked after
+// done forgot it, such as one whose Hijack returned after its request ended, is reported closed to state here,
+// since done already ran and net/http reports no close of a hijacked connection.
 func (h *hijacks) hijacked(w *ResponseRecorder, c net.Conn) {
 	h.mu.Lock()
-	h.conns[w] = c
-	killed := h.killed
+	hc, ok := h.conns[w]
+	closeNow := false
+	if ok {
+		hc.conn = c
+		closeNow = !hc.closed && (h.killed || h.draining)
+		hc.closed = hc.closed || closeNow
+	}
 	h.mu.Unlock()
-	if killed {
+	if !ok {
+		// done forgot this handler before net/http finished hijacking: nothing waits for the connection, so it is
+		// closed, and it is reported closed here because done could not.
+		_ = c.Close()
+		if h.state != nil {
+			h.state.OnConnState(c, transport.ConnClosed)
+		}
+		return
+	}
+	if closeNow {
 		_ = c.Close()
 	}
 }
@@ -261,7 +298,10 @@ func (h *hijacks) hijacked(w *ResponseRecorder, c net.Conn) {
 // a hijacked connection closed, so done reports it to state, as the server stops tracking it.
 func (h *hijacks) done(w *ResponseRecorder) {
 	h.mu.Lock()
-	c := h.conns[w]
+	var c net.Conn
+	if hc := h.conns[w]; hc != nil {
+		c = hc.conn
+	}
 	delete(h.conns, w)
 	if len(h.conns) == 0 && h.idle != nil {
 		close(h.idle)
@@ -294,15 +334,25 @@ func (h *hijacks) wait(ctx context.Context) error {
 	}
 }
 
+// drain marks the start of Terminate, so that a connection hijacked from now on is closed at once: the request
+// that hijacked it began after Shutdown stopped accepting requests, and waiting for its handler would hold
+// the termination until ctx.
+func (h *hijacks) drain() {
+	h.mu.Lock()
+	h.draining = true
+	h.mu.Unlock()
+}
+
 // kill closes the hijacked connections, and those hijacked from now on. The handlers' reads and writes then
 // fail.
 func (h *hijacks) kill() {
 	h.mu.Lock()
 	h.killed = true
 	conns := make([]net.Conn, 0, len(h.conns))
-	for _, c := range h.conns {
-		if c != nil {
-			conns = append(conns, c)
+	for _, hc := range h.conns {
+		if hc.conn != nil && !hc.closed {
+			hc.closed = true
+			conns = append(conns, hc.conn)
 		}
 	}
 	h.mu.Unlock()

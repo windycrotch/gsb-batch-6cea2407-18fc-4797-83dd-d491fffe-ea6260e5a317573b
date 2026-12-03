@@ -10,12 +10,15 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/efegreat/forgo/logger"
 	"github.com/efegreat/forgo/operation"
+	"github.com/efegreat/forgo/transport"
 
 	"github.com/rs/zerolog"
 )
@@ -464,4 +467,309 @@ func TestHijackedAfterKill(t *testing.T) {
 	if err := h.wait(context.Background()); err != nil {
 		t.Fatalf("wait: %v", err)
 	}
+}
+
+// TestHijackedAfterDrain checks that a connection hijacked once Terminate started is closed at once, since its
+// request began after Shutdown stopped accepting them: waiting for its handler would hold the termination.
+func TestHijackedAfterDrain(t *testing.T) {
+	var h hijacks
+	w := &ResponseRecorder{}
+	h.start(w)
+	h.drain()
+
+	server, client := net.Pipe()
+	defer client.Close()
+	h.hijacked(w, server)
+	if _, err := server.Write([]byte("x")); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("write: %v, want the connection closed", err)
+	}
+
+	h.done(w)
+	if err := h.wait(context.Background()); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+}
+
+// TestHijackedConcurrentlyWithDrain checks under the race detector that drain and hijack meet without losing
+// the connection: whichever order they run in, the connection is closed at most once, and only once it is
+// closed does its handler return, so that done never reports a connection twice.
+func TestHijackedConcurrentlyWithDrain(t *testing.T) {
+	for range 50 {
+		var h hijacks
+		var closed atomic.Int32
+		w := &ResponseRecorder{}
+		h.start(w)
+
+		server, client := net.Pipe()
+		defer client.Close()
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); <-start; h.drain() }()
+		go func() { defer wg.Done(); <-start; h.hijacked(w, countingConn{Conn: server, closed: &closed}) }()
+		close(start)
+		wg.Wait()
+
+		if h.conns[w] == nil {
+			t.Fatalf("drain or hijack lost the handler")
+		}
+		if got := closed.Load(); got > 1 {
+			t.Fatalf("connection closed %d times, want at most 1", got)
+		}
+		h.done(w)
+		if got := closed.Load(); got > 1 {
+			t.Fatalf("connection closed %d times, want at most 1", got)
+		}
+	}
+}
+
+// countingConn counts the Closes of its connection.
+type countingConn struct {
+	net.Conn
+	closed *atomic.Int32
+}
+
+func (c countingConn) Close() error {
+	c.closed.Add(1)
+	return c.Conn.Close()
+}
+
+// TestTerminateRejectsNewConnection checks that a request sent once Terminate started is refused, while a
+// request in flight is answered, with real listeners: the caller sees a refused connection, not one to a server
+// that is about to exit.
+func TestTerminateRejectsNewConnection(t *testing.T) {
+	started, canceled, release := make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{})
+	s := newTestServer(t, Config{Addr: freeAddr(t), Routes: blockingRoutes(started, canceled, release)})
+	served := startServer(t, s)
+
+	answered := make(chan int, 1)
+	go func() {
+		resp, err := testClient.Get("http://" + s.cfg.Addr + "/block")
+		if err != nil {
+			answered <- 0
+			return
+		}
+		_ = resp.Body.Close()
+		answered <- resp.StatusCode
+	}()
+	<-started
+
+	terminated := make(chan error, 1)
+	go func() { terminated <- s.Terminate(context.Background()) }()
+
+	// The listener is closed before the request in flight finishes.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if conn, err := net.DialTimeout("tcp", s.cfg.Addr, time.Second); err != nil {
+			break // refused: the listener is closed
+		} else {
+			_ = conn.Close()
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the listener accepted a connection while the request in flight was still answered")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	close(release)
+	if err := <-terminated; err != nil {
+		t.Fatalf("terminate: %v", err)
+	}
+	if status := <-answered; status != http.StatusOK {
+		t.Fatalf("request in flight answered %d, want 200", status)
+	}
+	waitServed(t, served)
+}
+
+// TestTerminateDrainsHijacked checks the whole termination on real listeners: a hijacked connection that returns
+// when Terminating closes ends within the deadline, Terminate returns before its deadline, and no hijacked
+// connection outlives the server.
+func TestTerminateDrainsHijacked(t *testing.T) {
+	hijacked, returned := make(chan struct{}), make(chan struct{})
+	routes := hijackRoutes(func(st *State, _ net.Conn) {
+		close(hijacked)
+		<-st.Terminating()
+		close(returned)
+	})
+	s := newTestServer(t, Config{Addr: freeAddr(t), Routes: routes})
+	served := startServer(t, s)
+	dialHijack(t, s.cfg.Addr)
+	<-hijacked
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.Terminate(ctx); err != nil {
+		t.Fatalf("terminate: %v", err)
+	}
+	select {
+	case <-returned:
+	default:
+		t.Fatal("Terminate returned before the handler of the hijacked connection")
+	}
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("Terminate outlived its deadline: %v", err)
+	}
+	waitServed(t, served)
+}
+
+// TestTerminateForcesHijacked checks that a hijacked connection whose handler did not return by the deadline is
+// forced closed after Terminate gave up, so that its reads fail and the server can exit: Terminate returns
+// ctx's error, and Kill then closes the connection.
+func TestTerminateForcesHijacked(t *testing.T) {
+	started, readFailed := make(chan struct{}), make(chan error, 1)
+	routes := hijackRoutes(func(_ *State, conn net.Conn) {
+		close(started)
+		_, err := conn.Read(make([]byte, 1)) // until Kill closes it
+		readFailed <- err
+	})
+	s := newTestServer(t, Config{Addr: freeAddr(t), Routes: routes})
+	served := startServer(t, s)
+	dialHijack(t, s.cfg.Addr)
+	<-started
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := s.Terminate(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("terminate: %v, want the context's error", err)
+	}
+
+	s.Kill()
+	select {
+	case err := <-readFailed:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("read: %v, want net.ErrClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the hijacked connection did not end after Kill")
+	}
+	waitServed(t, served)
+}
+
+// TestTerminateThenHijackIsClosed checks the concurrent case on real listeners: a request that reaches a handler
+// once the listener is closed hijacks its connection after Terminate started, and that connection is closed at
+// once, so the handler's reads fail and Terminate returns without waiting for it.
+func TestTerminateThenHijackIsClosed(t *testing.T) {
+	proceed := make(chan struct{})
+	hijacked, readFailed := make(chan struct{}), make(chan error, 1)
+	hijack := HandlerAs[struct{}, struct{}](func() Handler[struct{}, struct{}] {
+		return func(ctx context.Context, _ struct{}) (struct{}, error) {
+			op, _ := operation.FromCtx(ctx)
+			<-proceed // the connection was accepted before Terminate, its handler runs after it
+			conn, rw, err := http.NewResponseController(op.State.(*State).Writer).Hijack()
+			if err != nil {
+				readFailed <- err
+				return struct{}{}, err
+			}
+			defer conn.Close()
+			close(hijacked)
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n")
+			_ = rw.Flush()
+			_, err = conn.Read(make([]byte, 1))
+			readFailed <- err
+			return struct{}{}, nil
+		}
+	})
+	routes := append(testRoutes(), RouteConfig{Name: "late", Method: "GET", Path: "/late", Handler: hijack})
+	s := newTestServer(t, Config{Addr: freeAddr(t), Routes: routes})
+	served := startServer(t, s)
+
+	conn, err := net.Dial("tcp", s.cfg.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := io.WriteString(conn, "GET /late HTTP/1.1\r\nHost: test\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	// The request reached its handler, which blocks until Terminate started.
+	time.Sleep(20 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	terminated := make(chan error, 1)
+	go func() { terminated <- s.Terminate(ctx) }()
+	time.Sleep(20 * time.Millisecond) // Shutdown is waiting for the request handed to the handler
+	close(proceed)                    // the handler hijacks now, after Terminate started
+
+	select {
+	case <-hijacked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler did not hijack")
+	}
+	select {
+	case err := <-readFailed:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("read: %v, want net.ErrClosed: the connection hijacked after Terminate started must be closed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection hijacked after Terminate started was not closed")
+	}
+	if err := <-terminated; err != nil {
+		t.Fatalf("terminate: %v", err)
+	}
+	waitServed(t, served)
+}
+
+// TestTerminateRepeated checks that Terminate may run concurrently, and more than once, without closing a
+// connection twice or panicking: every call returns the ctx error while a hijacked handler runs, and Kill then
+// closes it once.
+func TestTerminateRepeated(t *testing.T) {
+	started := make(chan struct{})
+	routes := hijackRoutes(func(_ *State, conn net.Conn) {
+		close(started)
+		_, _ = conn.Read(make([]byte, 1)) // until Kill closes it
+	})
+	s := newTestServer(t, Config{Addr: freeAddr(t), Routes: routes})
+	served := startServer(t, s)
+	dialHijack(t, s.cfg.Addr)
+	<-started
+
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			if err := s.Terminate(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("terminate: %v, want the context's error", err)
+			}
+		}()
+	}
+	wg.Wait()
+	s.Kill()
+	waitServed(t, served)
+}
+
+// TestHijackedAfterDone checks that a hijack that reaches the tracker after its handler returned, which no wait
+// covers, closes the connection and reports it closed once, since done could not.
+func TestHijackedAfterDone(t *testing.T) {
+	var h hijacks
+	states := &stateRecorder{}
+	h.state = states
+	w := &ResponseRecorder{}
+	h.start(w)
+	h.done(w) // the handler returned before net/http finished hijacking
+
+	server, client := net.Pipe()
+	defer client.Close()
+	h.hijacked(w, server)
+	if _, err := server.Write([]byte("x")); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("write: %v, want the connection closed", err)
+	}
+	if !slices.Equal(states.states, []transport.ConnState{transport.ConnClosed}) {
+		t.Fatalf("reported %v, want one ConnClosed", states.states)
+	}
+}
+
+// stateRecorder records the connection states reported to it.
+type stateRecorder struct {
+	states []transport.ConnState
+}
+
+func (r *stateRecorder) OnAcceptError(error) {}
+
+func (r *stateRecorder) OnConnState(_ net.Conn, state transport.ConnState) {
+	r.states = append(r.states, state)
 }
