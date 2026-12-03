@@ -17,6 +17,7 @@ import (
 type gwService struct {
 	nh.UnimplementedGatewayServer
 
+	proxy        *Proxy
 	sessionCount *atomic.Int32
 	sessionHub   *SessionHub
 	stateTable   *stateTable
@@ -106,23 +107,8 @@ func (s *gwService) ReplaceServiceRoute(ctx context.Context, req *nh.ReplaceServ
 }
 
 func (s *gwService) SendReply(ctx context.Context, req *nh.SendReplyRequest) (*nh.SendReplyResponse, error) {
-	sess, ok := s.sessionHub.Load(req.GetSessionId())
-	if !ok {
-		return &nh.SendReplyResponse{}, nil
-	}
-
-	if req.GetReply().GetServiceCode() == 0 {
-		return nil, status.Error(codes.InvalidArgument, "invalid reply, from_service is empty")
-	} else if req.GetReply().GetCode() == 0 {
-		return nil, status.Error(codes.InvalidArgument, "invalid reply, message_type is empty")
-	}
-
-	if err := sess.Send(req.GetReply()); err != nil {
-		return nil, err
-	}
-	return nh.SendReplyResponse_builder{
-		Success: true,
-	}.Build(), nil
+	// 走Proxy的下行发送入口，确保不会向已经被替换掉的旧会话发送消息
+	return s.proxy.SendReply(ctx, req)
 }
 
 // NewGatewayClient 网关管理接口客户端

@@ -48,6 +48,9 @@ type Options struct {
 	// 每次请求的接口执行超时时间，默认5秒
 	RequstTimeout time.Duration
 
+	// 会话断开之后，延迟清理状态路由的时间
+	StateCleanupDelay time.Duration
+
 	// 请求消息拦截器
 	// 每个请求都会经过这个拦截器，通过之后才会转发到上游服务
 	RequestInterceptor RequestInterceptor
@@ -65,6 +68,7 @@ func newOptions() *Options {
 	return &Options{
 		KeepaliveInterval:     1 * time.Minute,
 		RequstTimeout:         5 * time.Second,
+		StateCleanupDelay:     DefaultStateCleanupDelay,
 		RequestInterceptor:    defaultRequestInterceptor,
 		ConnectInterceptor:    defaultConnectInterceptor,
 		DisconnectInterceptor: defaultDisconnectInterceptor,
@@ -203,6 +207,15 @@ func WithKeepaliveInterval(interval time.Duration) Option {
 func WithRequestTimeout(timeout time.Duration) Option {
 	return func(opt *Options) {
 		opt.RequstTimeout = timeout.Abs()
+	}
+}
+
+// WithStateCleanupDelay 设置会话断开之后延迟清理状态路由的时间
+//
+// 延迟期间同一个账号重新连接时，清理任务会被放弃。
+func WithStateCleanupDelay(delay time.Duration) Option {
+	return func(opt *Options) {
+		opt.StateCleanupDelay = delay.Abs()
 	}
 }
 

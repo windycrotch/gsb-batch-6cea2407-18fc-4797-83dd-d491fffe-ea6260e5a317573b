@@ -32,6 +32,11 @@ import (
 // WriteTimeout 网络连接写超时时间
 var WriteTimeout = 5 * time.Second
 
+// StateCleanupDelay 会话断开之后，延迟清理状态路由的默认时间
+//
+// 在延迟期间如果同一个账号重新连接，清理任务会被放弃。
+const DefaultStateCleanupDelay = 5 * time.Minute
+
 // Session 连接会话
 type Session interface {
 	Type() string
@@ -55,30 +60,92 @@ type Proxy struct {
 	sessions     *SessionHub
 	sessionCount *atomic.Int32
 	stateTable   *stateTable
-	cleanJobs    *gokit.MapOf[string, *time.Timer]
+	cleanJobs    *gokit.MapOf[string, *stateCleanJob]
 	done         chan struct{}
+
+	// connectMu 串行化会话登记、注销与延迟清理任务
+	//
+	// 同一个账号的"关闭旧会话 -> 登记新会话"必须是一个原子过程，否则旧会话的
+	// 清理流程可能在新会话登记之后才执行，把新会话从会话集合里删掉；反过来，
+	// 也可能出现旧会话尚未关闭、新会话已经可以收发消息的窗口。
+	//
+	// 延迟清理任务也需要持有这把锁才能检查会话是否已经重连，保证"检查"与
+	// "清理"之间不会被新的连接插入。
+	connectMu sync.Mutex
+
+	// connectedAt 记录当前会话的登记时间
+	//
+	// 只在持有 connectMu 时读写。用于判断收到的跨网关 UserConnected 事件是否
+	// 早于本地当前会话，避免事件总线延迟或乱序时，把用户在本地刚建立的新连接
+	// 及其状态路由误删。
+	connectedAt map[string]time.Time
+
+	// sendMu 保护下行消息与会话替换之间的互斥
+	//
+	// 发送下行消息时持有读锁，替换会话时持有写锁。这样可以保证在新会话登记
+	// 完成之前，旧会话已经没有正在发送中的下行消息；同理，旧会话被替换之后
+	// 也不可能再成功发送。
+	sendMu sync.RWMutex
+}
+
+// stateCleanJob 状态路由延迟清理任务
+//
+// timer使用time.AfterFunc创建，它的C字段为nil，因此不能通过读取C等待任务结束，
+// 取消任务必须依赖任务对象的身份判断。
+type stateCleanJob struct {
+	userID string
+	timer  *time.Timer
+}
+
+// stop 停止定时器
+//
+// 定时器可能已经触发，回调函数会持有connectMu之后检查任务是否仍然是当前任务，
+// 因此这里不需要等待回调结束。
+func (job *stateCleanJob) stop() {
+	if job.timer != nil {
+		job.timer.Stop()
+	}
 }
 
 // NewProxy 构造函数
 func NewProxy(nodeID ulid.ULID, opt ...Option) (*Proxy, error) {
+	p := newProxy(nodeID, opt...)
+
+	if err := p.opts.Validate(); err != nil {
+		return nil, err
+	}
+
+	return p, nil
+}
+
+// newProxy 构造Proxy，但不做完整配置检查
+//
+// 会话生命周期逻辑只依赖初始化逻辑与事件总线，测试时可以在缺少网络传输层
+// 与主动消息总线的情况下直接驱动 onConnect/onDisconnect。
+func newProxy(nodeID ulid.ULID, opt ...Option) *Proxy {
 	p := &Proxy{
 		nodeID:       nodeID.String(),
 		opts:         newOptions(),
 		sessions:     newSessionHub(),
 		sessionCount: &atomic.Int32{},
 		stateTable:   newStateTable(),
-		cleanJobs:    gokit.NewMapOf[string, *time.Timer](),
+		cleanJobs:    gokit.NewMapOf[string, *stateCleanJob](),
 		done:         make(chan struct{}),
+		connectedAt:  map[string]time.Time{},
 	}
 
 	for _, fn := range opt {
 		fn(p.opts)
 	}
 
-	if err := p.opts.Validate(); err != nil {
-		return nil, err
+	// 路由表写入之前确认会话仍然在线，避免已经断开或被跨网关事件清理掉的
+	// 会话，在清理之后又通过并发执行的请求把路由写回路由表
+	p.stateTable.isSessionAlive = func(sessID string) bool {
+		_, ok := p.sessions.Load(sessID)
+		return ok
 	}
-	return p, nil
+
+	return p
 }
 
 // Name 服务名称
@@ -136,6 +203,7 @@ func (p *Proxy) Stop(ctx context.Context) {
 // NewGRPCService 网关管理服务
 func (p *Proxy) NewGRPCService() nh.GatewayServer {
 	return &gwService{
+		proxy:        p,
 		sessionCount: p.sessionCount,
 		sessionHub:   p.sessions,
 		stateTable:   p.stateTable,
@@ -152,20 +220,28 @@ func (p *Proxy) SessionHub() *SessionHub {
 	return p.sessions
 }
 
-func (p *Proxy) init(ctx context.Context) {
-	p.opts.EventBus.Subscribe(ctx, func(ev event.UserConnected, _ time.Time) {
+// listenUserConnected 订阅用户连接事件
+//
+// 其它网关上有同一账号连接时，关闭本网关上的旧会话并清理其状态路由。
+func (p *Proxy) listenUserConnected(ctx context.Context) {
+	p.opts.EventBus.Subscribe(ctx, func(ev event.UserConnected, t time.Time) {
 		if ev.GatewayID != p.nodeID {
-			// 禁止同一个用户同时连接多个网关
-			if sess, ok := p.sessions.Load(ev.UserID); ok {
-				logger.Warn("close duplicate session, user connect to other gateway", "session", sess)
-				_ = sess.Close()
-			}
-
-			// 如果用户已经连接到其它网关，则清除状态路由表中该用户的记录
-			// 防止用户在多个网关之间反复连接后导致的状态混乱
-			p.stateTable.CleanSession(ev.UserID)
+			p.closeSessionForRemoteConnect(ev, t)
 		}
 	})
+}
+
+// listenNodeDeleted 订阅节点删除事件
+//
+// 节点下线之后，清除所有指向它的状态路由，避免请求被路由到已经下线的节点。
+func (p *Proxy) listenNodeDeleted(ctx context.Context) {
+	p.opts.Registry.SubscribeDelete(ctx, func(entry cluster.NodeEntry) {
+		p.stateTable.CleanNode(entry.ID)
+	})
+}
+
+func (p *Proxy) init(ctx context.Context) {
+	p.listenUserConnected(ctx)
 
 	// 处理主动下行消息
 	wgPool := gokit.NewPoolOf(func() *sync.WaitGroup {
@@ -218,9 +294,9 @@ func (p *Proxy) init(ctx context.Context) {
 		wg.Wait()
 	})
 
-	p.opts.Registry.SubscribeDelete(ctx, func(entry cluster.NodeEntry) {
-		p.stateTable.CleanNode(entry.ID)
-	})
+	if p.opts.Registry != nil {
+		p.listenNodeDeleted(ctx)
+	}
 
 	go p.removeZombie()
 }
@@ -454,19 +530,40 @@ func (p *Proxy) onConnect(ctx context.Context, sess Session) error {
 		return err
 	}
 
-	// 断开同一个用户的其它连接
-	if prev, ok := p.sessions.Load(sess.ID()); ok {
-		logger.Warn("close duplicate session", "session", prev)
+	// 会话登记是一个原子过程：
+	//  1. 作废这个账号之前断线时创建的清理任务
+	//  2. 先登记新会话，再关闭旧会话
+	//
+	// 先登记新会话再关闭旧会话的原因：
+	//  - 会话关闭会触发旧连接的onDisconnect，旧连接可能在新会话登记之后才执行
+	//    注销；注销使用"比较并删除"语义，只会删掉它自己，不会误删新会话。
+	//  - 在新会话登记之前，旧会话仍然占用会话集合中的位置，任何时刻同一个账号
+	//    最多只有一条记录，不存在两条会话同时在集合里的窗口。
+	//  - 关闭旧会话时持有connectMu，旧连接的注销流程也需要这把锁，所以旧会话
+	//    必须等新会话登记完成后才能继续清理，不会把新会话从集合里删掉。
+	p.connectMu.Lock()
 
-		_ = prev.Close()
+	// 放弃之前断线创建的清理任务
+	if job, ok := p.cleanJobs.LoadAndDelete(sess.ID()); ok {
+		job.stop()
 	}
+	// 事件总线的时间戳精度是微秒，这里按同样的精度截断后再比较，
+	// 避免同一微秒内发生的事件被误判为早于本地连接建立时间
+	p.connectedAt[sess.ID()] = time.Now().Truncate(time.Microsecond)
 
-	// 放弃之前断线创造的清理任务
-	if timer, ok := p.cleanJobs.Load(sess.ID()); ok {
-		if !timer.Stop() {
-			<-timer.C
-		}
-		p.cleanJobs.Delete(sess.ID())
+	// 替换会话时持有sendMu写锁：任何正在发送中的下行消息要么在替换之前完成，
+	// 要么在替换之后因为会话身份不匹配而失败。因此不会出现旧会话与新会话同时
+	// 可以成功发送下行消息的窗口。
+	p.sendMu.Lock()
+	prev, hasPrev := p.sessions.Load(sess.ID())
+	p.sessions.Store(sess)
+	p.sendMu.Unlock()
+
+	p.connectMu.Unlock()
+
+	if hasPrev {
+		logger.Warn("close duplicate session", "session", prev)
+		_ = prev.Close()
 	}
 
 	if err := p.opts.EventBus.Publish(ctx, event.UserConnected{
@@ -475,16 +572,38 @@ func (p *Proxy) onConnect(ctx context.Context, sess Session) error {
 		RemoteAddr: sess.RemoteAddr(),
 		Metadata:   md,
 	}); err != nil {
-		return fmt.Errorf("publish event, %w", err)
+		// 事件发布失败不会影响本网关的会话有效性，跨网关的旧连接会在其自身的
+		// 心跳超时之后被移除，因此这里只记录日志，不中断连接。
+		logger.Error("publish user connected event", "error", err, "session", sess)
 	}
 
-	p.sessions.Store(sess)
 	return nil
 }
 
 func (p *Proxy) onDisconnect(ctx context.Context, sess Session) {
 	p.opts.DisconnectInterceptor(ctx, sess)
-	p.sessions.Delete(sess)
+
+	p.connectMu.Lock()
+	// 只有当前登记的就是这个会话时才注销，避免旧连接的注销流程把重连后的
+	// 新会话删掉。会话已经不是当前登记对象，说明它已经被重连流程替换，
+	// 此时不应再安排清理任务（新连接或者替换流程已经负责后续状态）。
+	if !p.sessions.deleteIfCurrent(sess) {
+		p.connectMu.Unlock()
+		return
+	}
+	delete(p.connectedAt, sess.ID())
+
+	// 安排延迟清理任务。如果这个账号已经重连，新的连接会作废旧任务；
+	// 清理任务执行时还会再次确认会话不存在，防止定时器与重连并发时误删。
+	job := &stateCleanJob{userID: sess.ID()}
+	job.timer = time.AfterFunc(p.opts.StateCleanupDelay, func() {
+		p.runStateCleanJob(job)
+	})
+
+	if stale, ok := p.cleanJobs.Swap(sess.ID(), job); ok {
+		stale.stop()
+	}
+	p.connectMu.Unlock()
 
 	// 即使出错也不中断断开流程
 	_ = p.opts.EventBus.Publish(ctx, event.UserDisconnected{
@@ -492,14 +611,64 @@ func (p *Proxy) onDisconnect(ctx context.Context, sess Session) {
 		GatewayID:  p.nodeID,
 		RemoteAddr: sess.RemoteAddr(),
 	})
+}
 
-	// 延迟5分钟之后，确认session不存在了，则清除相关数据
-	p.cleanJobs.Store(sess.ID(), time.AfterFunc(5*time.Minute, func() {
-		if _, ok := p.sessions.Load(sess.ID()); !ok {
-			p.stateTable.CleanSession(sess.ID())
-		}
-		p.cleanJobs.Delete(sess.ID())
-	}))
+// runStateCleanJob 执行状态路由延迟清理
+func (p *Proxy) runStateCleanJob(job *stateCleanJob) {
+	p.connectMu.Lock()
+	defer p.connectMu.Unlock()
+
+	// 任务已经不是当前任务，说明期间发生了重连并创建了新任务，直接放弃
+	if cur, ok := p.cleanJobs.Load(job.userID); !ok || cur != job {
+		return
+	}
+	p.cleanJobs.Delete(job.userID)
+
+	// 会话已经重新建立，清理必须放弃
+	if _, ok := p.sessions.Load(job.userID); ok {
+		return
+	}
+
+	p.stateTable.CleanSession(job.userID)
+}
+
+// closeSessionForRemoteConnect 处理其它网关发来的用户连接事件
+func (p *Proxy) closeSessionForRemoteConnect(ev event.UserConnected, eventTime time.Time) {
+	p.connectMu.Lock()
+
+	// 事件时间早于本地当前会话的建立时间，说明这是一个陈旧事件：
+	// 用户是在这个事件之后才连接到本地网关的，不应该因为这条旧事件关闭新连接
+	if connectedAt, ok := p.connectedAt[ev.UserID]; ok && !eventTime.IsZero() && eventTime.Before(connectedAt) {
+		p.connectMu.Unlock()
+		return
+	}
+
+	sess, hasSession := p.sessions.Load(ev.UserID)
+	if hasSession {
+		logger.Warn("close duplicate session, user connect to other gateway", "session", sess)
+	}
+
+	// 先注销本地会话，再清理状态路由。
+	//
+	// 注销之后，任何并发执行的请求都无法再通过 isSessionAlive 检查把路由写回
+	// 路由表；注销与会话关闭在同一个临界区内完成，与下行发送互斥，不会在关闭
+	// 之后还有消息发送成功。
+	delete(p.connectedAt, ev.UserID)
+
+	p.sendMu.Lock()
+	if hasSession {
+		p.sessions.Delete(sess)
+	}
+	p.stateTable.CleanSession(ev.UserID)
+	p.sendMu.Unlock()
+
+	p.connectMu.Unlock()
+
+	// 关闭操作放在锁外执行：关闭会触发该会话自己的注销流程，不能在持有锁时
+	// 等待它完成
+	if hasSession {
+		_ = sess.Close()
+	}
 }
 
 func (p *Proxy) getUpstream(sess Session, req *nh.Request, desc cluster.GRPCServiceDesc) (conn *grpc.ClientConn, err error) {
@@ -634,13 +803,58 @@ func (p *Proxy) submitTask(task func(), logMsg string, logArgs ...any) bool {
 }
 
 func (p *Proxy) sendReply(sess Session, reply *nh.Reply) {
-	if err := sess.Send(reply); err != nil {
+	if err := p.sendToSession(sess, reply); err != nil && !errors.Is(err, errSessionReplaced) {
 		logger.Error("send reply",
 			"error", err,
 			"session", sess,
 			"reply", reply,
 		)
 	}
+}
+
+var errSessionReplaced = errors.New("session replaced")
+
+// SendReply 向指定会话发送下行消息
+//
+// 这是网关gRPC管理接口的下行入口，同样要经过会话有效性检查，避免向已经
+// 被替换掉的旧会话发送消息。
+func (p *Proxy) SendReply(ctx context.Context, req *nh.SendReplyRequest) (*nh.SendReplyResponse, error) {
+	sess, ok := p.sessions.Load(req.GetSessionId())
+	if !ok {
+		return &nh.SendReplyResponse{}, nil
+	}
+
+	if req.GetReply().GetServiceCode() == 0 {
+		return nil, status.Error(codes.InvalidArgument, "invalid reply, from_service is empty")
+	} else if req.GetReply().GetCode() == 0 {
+		return nil, status.Error(codes.InvalidArgument, "invalid reply, message_type is empty")
+	}
+
+	if err := p.sendToSession(sess, req.GetReply()); err != nil {
+		if errors.Is(err, errSessionReplaced) {
+			return &nh.SendReplyResponse{}, nil
+		}
+		return nil, err
+	}
+	return nh.SendReplyResponse_builder{
+		Success: true,
+	}.Build(), nil
+}
+
+// sendToSession 向会话发送下行消息
+//
+// 发送过程持有sendMu读锁，并确认目标会话仍然是该账号当前登记的会话。
+// 替换或关闭旧会话时持有写锁，因此旧会话被替换之后不可能再有任何下行消息
+// 发送成功，保证同一账号在任一时刻至多只有一条会话可以发送。
+func (p *Proxy) sendToSession(sess Session, reply *nh.Reply) error {
+	p.sendMu.RLock()
+	defer p.sendMu.RUnlock()
+
+	if cur, ok := p.sessions.Load(sess.ID()); !ok || cur != sess {
+		return errSessionReplaced
+	}
+
+	return sess.Send(reply)
 }
 
 // 定时移除心跳超时的连接
@@ -702,8 +916,16 @@ func (h *SessionHub) Load(id string) (Session, bool) {
 }
 
 // Delete 删除会话
+//
+// 只有当会话集合中保存的仍然是 sess 本身时才会删除，避免旧会话的注销流程
+// 把已经替换上的新会话删掉。
 func (h *SessionHub) Delete(sess Session) {
-	h.sessions.CompareAndDelete(sess.ID(), sess)
+	h.deleteIfCurrent(sess)
+}
+
+// deleteIfCurrent 删除当前登记的会话，返回值表示是否真的删除了
+func (h *SessionHub) deleteIfCurrent(sess Session) bool {
+	return h.sessions.CompareAndDelete(sess.ID(), sess)
 }
 
 // Range 遍历会话
